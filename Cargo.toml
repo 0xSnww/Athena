@@ -46,4 +46,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.16", features = ["v4", "serde"] }
 vt100 = "0.18"
-wry = "0.58"
+wry = { version = "0.58", features = ["devtools"] }
