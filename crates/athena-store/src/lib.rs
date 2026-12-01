@@ -1,0 +1,1357 @@
+use anyhow::{Context, Result};
+use athena_core::{
+    BuildState, ChatItem, ChatItemKind, ContextMetrics, FollowUpMode, ModelRef, Project,
+    ProviderKind, QueuedMessage, TerminalBuildProgress, Thread, ThreadStatus, UsageMeter,
+};
+use chrono::{DateTime, Duration, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredEnvironment {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub tags: Vec<String>,
+    pub online: bool,
+    pub cpu_pct: f32,
+    pub mem_pct: f32,
+    pub active_agents: u32,
+    pub latency_ms: u32,
+    pub pinned_project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredSubagent {
+    pub id: String,
+    pub thread_id: String,
+    pub role: String,
+    pub model: String,
+    pub env_id: String,
+    pub status: String,
+    pub progress_pct: u8,
+    pub last_action: String,
+    pub elapsed_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredSwarmWorker {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub workspace: String,
+    pub state: String,
+    pub brief: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredTeamworkPost {
+    pub id: String,
+    pub author: String,
+    pub mentions: Vec<String>,
+    pub group_tag: Option<String>,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredAutomation {
+    pub id: String,
+    pub name: String,
+    pub trigger_kind: String,
+    pub schedule_expr: String,
+    pub action_kind: String,
+    pub action_payload: String,
+    pub enabled: bool,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub last_status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredDesignAnnotation {
+    pub id: String,
+    pub thread_id: String,
+    pub url: String,
+    pub selector: String,
+    pub attribute_name: String,
+    pub attribute_value: String,
+    pub note: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Thread-safe SQLite repository powering both `athena-app` and `athena-cli` / `athena-tui`.
+#[derive(Clone)]
+pub struct AthenaStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl AthenaStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        if let Some(parent) = path.as_ref().parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating db directory {}", parent.display()))?;
+        }
+        let conn = Connection::open(path)?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                root_path TEXT NOT NULL,
+                default_branch TEXT NOT NULL,
+                pinned_env_id TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS threads (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                status_json TEXT NOT NULL,
+                worktree_path TEXT,
+                worktree_branch TEXT,
+                active_model_json TEXT NOT NULL,
+                follow_up_mode TEXT NOT NULL,
+                env_id TEXT NOT NULL,
+                context_json TEXT NOT NULL,
+                conversation_id TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS kv_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_items (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                kind_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS follow_up_queue (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                dispatched INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS environments (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                user_name TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                online INTEGER NOT NULL,
+                cpu_pct REAL NOT NULL,
+                mem_pct REAL NOT NULL,
+                active_agents INTEGER NOT NULL,
+                latency_ms INTEGER NOT NULL,
+                pinned_project_id TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS subagents (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                model TEXT NOT NULL,
+                env_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                progress_pct INTEGER NOT NULL,
+                last_action TEXT NOT NULL,
+                elapsed_secs INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS swarm_workers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                model TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                state TEXT NOT NULL,
+                brief TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS teamwork_posts (
+                id TEXT PRIMARY KEY,
+                author TEXT NOT NULL,
+                mentions_json TEXT NOT NULL,
+                group_tag TEXT,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS automations (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                trigger_kind TEXT NOT NULL,
+                schedule_expr TEXT NOT NULL,
+                action_kind TEXT NOT NULL,
+                action_payload TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                last_run_at TEXT,
+                last_status TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS design_annotations (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                url TEXT NOT NULL,
+                selector TEXT NOT NULL,
+                attribute_name TEXT NOT NULL,
+                attribute_value TEXT NOT NULL,
+                note TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS usage_meters (
+                provider TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                tokens_used INTEGER NOT NULL,
+                tokens_limit INTEGER NOT NULL,
+                cost_usd REAL NOT NULL,
+                window_label TEXT NOT NULL
+            );
+            ",
+        )?;
+        // Backwards-compatible migration for existing SQLite databases created before conversation_id.
+        let _ = conn.execute("ALTER TABLE threads ADD COLUMN conversation_id TEXT", []);
+        Ok(())
+    }
+
+    pub fn upsert_project(&self, project: &Project) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO projects (id, name, root_path, default_branch, pinned_env_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               root_path = excluded.root_path,
+               default_branch = excluded.default_branch,
+               pinned_env_id = excluded.pinned_env_id",
+            params![
+                project.id,
+                project.name,
+                project.root_path,
+                project.default_branch,
+                project.pinned_env_id,
+                project.created_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<Project>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, root_path, default_branch, pinned_env_id, created_at
+             FROM projects ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let created: String = row.get(5)?;
+            Ok(Project {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                root_path: row.get(2)?,
+                default_branch: row.get(3)?,
+                pinned_env_id: row.get(4)?,
+                created_at: DateTime::parse_from_rfc3339(&created)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn upsert_thread(&self, thread: &Thread) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO threads (
+                id, project_id, title, status_json, worktree_path, worktree_branch,
+                active_model_json, follow_up_mode, env_id, context_json, conversation_id, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                project_id = excluded.project_id,
+                title = excluded.title,
+                status_json = excluded.status_json,
+                worktree_path = excluded.worktree_path,
+                worktree_branch = excluded.worktree_branch,
+                active_model_json = excluded.active_model_json,
+                follow_up_mode = excluded.follow_up_mode,
+                env_id = excluded.env_id,
+                context_json = excluded.context_json,
+                conversation_id = excluded.conversation_id,
+                updated_at = excluded.updated_at",
+            params![
+                thread.id,
+                thread.project_id,
+                thread.title,
+                serde_json::to_string(&thread.status)?,
+                thread.worktree_path,
+                thread.worktree_branch,
+                serde_json::to_string(&thread.active_model)?,
+                thread.follow_up_mode.label(),
+                thread.env_id,
+                serde_json::to_string(&thread.context)?,
+                thread.conversation_id,
+                thread.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_thread(&self, thread_id: &str) -> Result<Option<Thread>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.query_row(
+            "SELECT id, project_id, title, status_json, worktree_path, worktree_branch,
+                    active_model_json, follow_up_mode, env_id, context_json, updated_at, conversation_id
+             FROM threads WHERE id = ?1",
+            params![thread_id],
+            Self::row_to_thread,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_threads(&self, project_id: Option<&str>) -> Result<Vec<Thread>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut out = Vec::new();
+        if let Some(pid) = project_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, title, status_json, worktree_path, worktree_branch,
+                        active_model_json, follow_up_mode, env_id, context_json, updated_at, conversation_id
+                 FROM threads WHERE project_id = ?1 ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map(params![pid], Self::row_to_thread)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, title, status_json, worktree_path, worktree_branch,
+                        active_model_json, follow_up_mode, env_id, context_json, updated_at, conversation_id
+                 FROM threads ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map([], Self::row_to_thread)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn row_to_thread(row: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
+        let status_json: String = row.get(3)?;
+        let model_json: String = row.get(6)?;
+        let follow_str: String = row.get(7)?;
+        let context_json: String = row.get(9)?;
+        let updated_str: String = row.get(10)?;
+        let conversation_id: Option<String> = row.get(11)?;
+
+        let status: ThreadStatus =
+            serde_json::from_str(&status_json).unwrap_or(ThreadStatus::Active);
+        let active_model: ModelRef = serde_json::from_str(&model_json)
+            .unwrap_or_else(|_| ModelRef::default_catalog().remove(0));
+        let follow_up_mode = if follow_str.eq_ignore_ascii_case("Queue") {
+            FollowUpMode::Queue
+        } else {
+            FollowUpMode::Steer
+        };
+        let context: ContextMetrics = serde_json::from_str(&context_json).unwrap_or_default();
+        let updated_at = DateTime::parse_from_rfc3339(&updated_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+
+        Ok(Thread {
+            id: row.get(0)?,
+            project_id: row.get(1)?,
+            title: row.get(2)?,
+            status,
+            worktree_path: row.get(4)?,
+            worktree_branch: row.get(5)?,
+            active_model,
+            follow_up_mode,
+            env_id: row.get(8)?,
+            context,
+            conversation_id,
+            updated_at,
+        })
+    }
+
+    pub fn append_chat_item(&self, thread_id: &str, kind: ChatItemKind) -> Result<ChatItem> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let next_seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM chat_items WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
+        let item = ChatItem::new(thread_id, next_seq, kind);
+        conn.execute(
+            "INSERT INTO chat_items (id, thread_id, seq, kind_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                item.id,
+                item.thread_id,
+                item.seq,
+                serde_json::to_string(&item.kind)?,
+                item.created_at.to_rfc3339()
+            ],
+        )?;
+        conn.execute(
+            "UPDATE threads SET updated_at = ?2 WHERE id = ?1",
+            params![thread_id, item.created_at.to_rfc3339()],
+        )?;
+        Ok(item)
+    }
+
+    pub fn list_chat_items(&self, thread_id: &str) -> Result<Vec<ChatItem>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, seq, kind_json, created_at
+             FROM chat_items WHERE thread_id = ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            let kind_json: String = row.get(3)?;
+            let created_str: String = row.get(4)?;
+            let kind: ChatItemKind = serde_json::from_str(&kind_json).unwrap_or(
+                ChatItemKind::AssistantMessage {
+                    text: "[corrupt item]".into(),
+                    model_display: "unknown".into(),
+                    tokens: 0,
+                },
+            );
+            let created_at = DateTime::parse_from_rfc3339(&created_str)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok(ChatItem {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                seq: row.get(2)?,
+                kind,
+                created_at,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn enqueue_follow_up(&self, msg: &QueuedMessage) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO follow_up_queue (id, thread_id, prompt, mode, created_at, dispatched)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                msg.id,
+                msg.thread_id,
+                msg.prompt,
+                msg.mode.label(),
+                msg.created_at.to_rfc3339(),
+                if msg.dispatched { 1 } else { 0 }
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pending_follow_ups(&self, thread_id: &str) -> Result<Vec<QueuedMessage>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, prompt, mode, created_at, dispatched
+             FROM follow_up_queue WHERE thread_id = ?1 AND dispatched = 0
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            let mode_str: String = row.get(3)?;
+            let created_str: String = row.get(4)?;
+            let disp: i64 = row.get(5)?;
+            Ok(QueuedMessage {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                prompt: row.get(2)?,
+                mode: if mode_str == "Queue" {
+                    FollowUpMode::Queue
+                } else {
+                    FollowUpMode::Steer
+                },
+                created_at: DateTime::parse_from_rfc3339(&created_str)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                dispatched: disp != 0,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn mark_follow_up_dispatched(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE follow_up_queue SET dispatched = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_environment(&self, env: &StoredEnvironment) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO environments (
+                id, name, kind, host, port, user_name, tags_json,
+                online, cpu_pct, mem_pct, active_agents, latency_ms, pinned_project_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                kind = excluded.kind,
+                host = excluded.host,
+                port = excluded.port,
+                user_name = excluded.user_name,
+                tags_json = excluded.tags_json,
+                online = excluded.online,
+                cpu_pct = excluded.cpu_pct,
+                mem_pct = excluded.mem_pct,
+                active_agents = excluded.active_agents,
+                latency_ms = excluded.latency_ms,
+                pinned_project_id = excluded.pinned_project_id",
+            params![
+                env.id,
+                env.name,
+                env.kind,
+                env.host,
+                env.port as i64,
+                env.user,
+                serde_json::to_string(&env.tags)?,
+                if env.online { 1 } else { 0 },
+                env.cpu_pct,
+                env.mem_pct,
+                env.active_agents as i64,
+                env.latency_ms as i64,
+                env.pinned_project_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_environments(&self) -> Result<Vec<StoredEnvironment>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, host, port, user_name, tags_json,
+                    online, cpu_pct, mem_pct, active_agents, latency_ms, pinned_project_id
+             FROM environments ORDER BY latency_ms ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let tags_json: String = row.get(6)?;
+            let online: i64 = row.get(7)?;
+            Ok(StoredEnvironment {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                host: row.get(3)?,
+                port: row.get::<_, i64>(4)? as u16,
+                user: row.get(5)?,
+                tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+                online: online != 0,
+                cpu_pct: row.get(8)?,
+                mem_pct: row.get(9)?,
+                active_agents: row.get::<_, i64>(10)? as u32,
+                latency_ms: row.get::<_, i64>(11)? as u32,
+                pinned_project_id: row.get(12)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn upsert_subagent(&self, sub: &StoredSubagent) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO subagents (id, thread_id, role, model, env_id, status, progress_pct, last_action, elapsed_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               status = excluded.status,
+               progress_pct = excluded.progress_pct,
+               last_action = excluded.last_action,
+               elapsed_secs = excluded.elapsed_secs",
+            params![
+                sub.id,
+                sub.thread_id,
+                sub.role,
+                sub.model,
+                sub.env_id,
+                sub.status,
+                sub.progress_pct as i64,
+                sub.last_action,
+                sub.elapsed_secs as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_subagents(&self) -> Result<Vec<StoredSubagent>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, role, model, env_id, status, progress_pct, last_action, elapsed_secs
+             FROM subagents ORDER BY elapsed_secs ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(StoredSubagent {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                role: row.get(2)?,
+                model: row.get(3)?,
+                env_id: row.get(4)?,
+                status: row.get(5)?,
+                progress_pct: row.get::<_, i64>(6)? as u8,
+                last_action: row.get(7)?,
+                elapsed_secs: row.get::<_, i64>(8)? as u64,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn upsert_swarm_worker(&self, w: &StoredSwarmWorker) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO swarm_workers (id, name, model, workspace, state, brief, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               model = excluded.model,
+               workspace = excluded.workspace,
+               state = excluded.state,
+               brief = excluded.brief,
+               updated_at = excluded.updated_at",
+            params![
+                w.id,
+                w.name,
+                w.model,
+                w.workspace,
+                w.state,
+                w.brief,
+                w.updated_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_swarm_workers(&self) -> Result<Vec<StoredSwarmWorker>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, model, workspace, state, brief, updated_at
+             FROM swarm_workers ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let ts: String = row.get(6)?;
+            Ok(StoredSwarmWorker {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                model: row.get(2)?,
+                workspace: row.get(3)?,
+                state: row.get(4)?,
+                brief: row.get(5)?,
+                updated_at: DateTime::parse_from_rfc3339(&ts)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn append_teamwork_post(&self, post: &StoredTeamworkPost) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO teamwork_posts (id, author, mentions_json, group_tag, body, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                post.id,
+                post.author,
+                serde_json::to_string(&post.mentions)?,
+                post.group_tag,
+                post.body,
+                post.created_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_teamwork_posts(&self) -> Result<Vec<StoredTeamworkPost>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, author, mentions_json, group_tag, body, created_at
+             FROM teamwork_posts ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let mentions_json: String = row.get(2)?;
+            let ts: String = row.get(5)?;
+            Ok(StoredTeamworkPost {
+                id: row.get(0)?,
+                author: row.get(1)?,
+                mentions: serde_json::from_str(&mentions_json).unwrap_or_default(),
+                group_tag: row.get(3)?,
+                body: row.get(4)?,
+                created_at: DateTime::parse_from_rfc3339(&ts)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn upsert_automation(&self, auto: &StoredAutomation) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO automations (
+                id, name, trigger_kind, schedule_expr, action_kind, action_payload,
+                enabled, last_run_at, last_status
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                trigger_kind = excluded.trigger_kind,
+                schedule_expr = excluded.schedule_expr,
+                action_kind = excluded.action_kind,
+                action_payload = excluded.action_payload,
+                enabled = excluded.enabled,
+                last_run_at = excluded.last_run_at,
+                last_status = excluded.last_status",
+            params![
+                auto.id,
+                auto.name,
+                auto.trigger_kind,
+                auto.schedule_expr,
+                auto.action_kind,
+                auto.action_payload,
+                if auto.enabled { 1 } else { 0 },
+                auto.last_run_at.map(|d| d.to_rfc3339()),
+                auto.last_status
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_automations(&self) -> Result<Vec<StoredAutomation>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, trigger_kind, schedule_expr, action_kind, action_payload,
+                    enabled, last_run_at, last_status
+             FROM automations ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let enabled: i64 = row.get(6)?;
+            let last_run: Option<String> = row.get(7)?;
+            Ok(StoredAutomation {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                trigger_kind: row.get(2)?,
+                schedule_expr: row.get(3)?,
+                action_kind: row.get(4)?,
+                action_payload: row.get(5)?,
+                enabled: enabled != 0,
+                last_run_at: last_run.and_then(|s| {
+                    DateTime::parse_from_rfc3339(&s)
+                        .ok()
+                        .map(|d| d.with_timezone(&Utc))
+                }),
+                last_status: row.get(8)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn save_design_annotation(&self, ann: &StoredDesignAnnotation) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO design_annotations (id, thread_id, url, selector, attribute_name, attribute_value, note, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                ann.id,
+                ann.thread_id,
+                ann.url,
+                ann.selector,
+                ann.attribute_name,
+                ann.attribute_value,
+                ann.note,
+                ann.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_design_annotations(&self, thread_id: &str) -> Result<Vec<StoredDesignAnnotation>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, url, selector, attribute_name, attribute_value, note, created_at
+             FROM design_annotations WHERE thread_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            let ts: String = row.get(7)?;
+            Ok(StoredDesignAnnotation {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                url: row.get(2)?,
+                selector: row.get(3)?,
+                attribute_name: row.get(4)?,
+                attribute_value: row.get(5)?,
+                note: row.get(6)?,
+                created_at: DateTime::parse_from_rfc3339(&ts)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn upsert_usage_meter(&self, meter: &UsageMeter) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO usage_meters (provider, label, tokens_used, tokens_limit, cost_usd, window_label)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(provider) DO UPDATE SET
+               label = excluded.label,
+               tokens_used = excluded.tokens_used,
+               tokens_limit = excluded.tokens_limit,
+               cost_usd = excluded.cost_usd,
+               window_label = excluded.window_label",
+            params![
+                meter.provider.short_tag(),
+                meter.label,
+                meter.tokens_used as i64,
+                meter.tokens_limit as i64,
+                meter.cost_usd,
+                meter.window_label,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_usage_meters(&self) -> Result<Vec<UsageMeter>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT provider, label, tokens_used, tokens_limit, cost_usd, window_label
+             FROM usage_meters ORDER BY label ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let p: String = row.get(0)?;
+            let provider = match p.as_str() {
+                "agy" => ProviderKind::Agy,
+                "claude" => ProviderKind::ClaudeCode,
+                "codex" => ProviderKind::Codex,
+                "anthropic" => ProviderKind::AnthropicApi,
+                "openai" => ProviderKind::OpenAiApi,
+                "gemini" => ProviderKind::GeminiApi,
+                _ => ProviderKind::Ollama,
+            };
+            Ok(UsageMeter {
+                provider,
+                label: row.get(1)?,
+                tokens_used: row.get::<_, i64>(2)? as u64,
+                tokens_limit: row.get::<_, i64>(3)? as u64,
+                cost_usd: row.get(4)?,
+                window_label: row.get(5)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_project(&self, project_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "DELETE FROM chat_items WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?1)",
+            params![project_id],
+        )?;
+        conn.execute("DELETE FROM threads WHERE project_id = ?1", params![project_id])?;
+        conn.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+        Ok(())
+    }
+
+    pub fn delete_automation(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute("DELETE FROM automations WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn delete_swarm_worker(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute("DELETE FROM swarm_workers WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn delete_subagent(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute("DELETE FROM subagents WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.query_row(
+            "SELECT value FROM kv_settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO kv_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_usage_delta(
+        &self,
+        provider: ProviderKind,
+        tokens_delta: u64,
+        cost_delta_usd: f64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let tag = provider.short_tag();
+        let changed = conn.execute(
+            "UPDATE usage_meters
+             SET tokens_used = tokens_used + ?2,
+                 cost_usd = cost_usd + ?3
+             WHERE provider = ?1",
+            params![tag, tokens_delta as i64, cost_delta_usd],
+        )?;
+        if changed == 0 {
+            conn.execute(
+                "INSERT INTO usage_meters (provider, label, tokens_used, tokens_limit, cost_usd, window_label)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    tag,
+                    provider.display_name(),
+                    tokens_delta as i64,
+                    1_000_000_i64,
+                    cost_delta_usd,
+                    "session".to_string(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn clear_demo_data(&self) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(
+            "
+            DELETE FROM chat_items WHERE thread_id IN ('thread-glass-shell', 'thread-env-lb', 'thread-ios-audit', 'thread-sqlite');
+            DELETE FROM threads WHERE id IN ('thread-glass-shell', 'thread-env-lb', 'thread-ios-audit', 'thread-sqlite');
+            DELETE FROM projects WHERE id IN ('proj-athena', 'proj-pulse');
+            DELETE FROM subagents WHERE id IN ('sub-ui', 'sub-rust');
+            DELETE FROM swarm_workers WHERE id IN ('sw-glass', 'sw-net', 'sw-qa');
+            ",
+        )?;
+        Ok(())
+    }
+
+    /// Seeds a rich, realistic workspace on first launch if no projects exist yet.
+    pub fn seed_demo_workspace_if_empty(&self, default_repo_path: &str) -> Result<bool> {
+        if !self.list_projects()?.is_empty() {
+            return Ok(false);
+        }
+
+        let catalog = ModelRef::default_catalog();
+        let gemini = catalog[0].clone();
+        let claude = catalog[1].clone();
+        let codex = catalog[3].clone();
+
+        let proj = Project {
+            id: "proj-athena".into(),
+            name: "Athena ADE".into(),
+            root_path: default_repo_path.to_string(),
+            default_branch: "main".into(),
+            pinned_env_id: Some("env-local".into()),
+            created_at: Utc::now(),
+        };
+        self.upsert_project(&proj)?;
+
+        let mut mobile_proj = Project::new("Pulse iOS Companion", "/tmp/pulse-ios", "main");
+        mobile_proj.id = "proj-pulse".into();
+        self.upsert_project(&mobile_proj)?;
+
+        // Primary active thread
+        let mut t1 = Thread::new(&proj.id, "Frosted glass shell & GPUI chrome", gemini.clone(), "env-local");
+        t1.id = "thread-glass-shell".into();
+        t1.worktree_branch = Some("athena/glass-shell".into());
+        t1.worktree_path = Some(format!("{default_repo_path}/.athena-worktrees/glass-shell"));
+        t1.context = ContextMetrics {
+            system_tokens: 6_400,
+            history_tokens: 42_000,
+            files_tokens: 28_600,
+            tools_tokens: 9_000,
+            context_limit: 200_000,
+        };
+        self.upsert_thread(&t1)?;
+
+        self.append_chat_item(
+            &t1.id,
+            ChatItemKind::UserMessage {
+                text: "Let's design the frosted glass shell with an animated ASCII background, square rounded buttons, and live Cargo build cards.".into(),
+            },
+        )?;
+        self.append_chat_item(
+            &t1.id,
+            ChatItemKind::AssistantMessage {
+                text: "Configured `WindowBackgroundAppearance::Blurred` with a 12fps ASCII Topography layer beneath translucent obsidian panels and `8px` rounded-square rail buttons.".into(),
+                model_display: claude.display_name.clone(),
+                tokens: 1_240,
+            },
+        )?;
+        self.append_chat_item(
+            &t1.id,
+            ChatItemKind::ModelSwitch {
+                from_model: claude.display_name.clone(),
+                from_provider: claude.provider,
+                to_model: gemini.display_name.clone(),
+                to_provider: gemini.provider,
+                context_carried_pct: 43,
+                note: Some("Switched for 1M context window + AGY Swarm coordination".into()),
+            },
+        )?;
+        self.append_chat_item(
+            &t1.id,
+            ChatItemKind::TerminalProgress {
+                progress: TerminalBuildProgress {
+                    command: "cargo check --workspace".into(),
+                    state: BuildState::Succeeded,
+                    current_step: "Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.21s".into(),
+                    completed_steps: 12,
+                    total_steps_est: 12,
+                    warnings: 0,
+                    errors: 0,
+                    elapsed_ms: 4210,
+                    recent_lines: vec![
+                        "   Compiling athena-core v0.1.0".into(),
+                        "   Compiling athena-store v0.1.0".into(),
+                        "   Compiling athena-app v0.1.0".into(),
+                        "    Finished `dev` profile in 4.21s".into(),
+                    ],
+                },
+            },
+        )?;
+
+        // Second active thread needing attention
+        let mut t2 = Thread::new(&proj.id, "Tailscale + SSH load balancer routing", codex.clone(), "env-local");
+        t2.id = "thread-env-lb".into();
+        t2.status = ThreadStatus::NeedsAttention;
+        t2.follow_up_mode = FollowUpMode::Queue;
+        t2.context = ContextMetrics {
+            system_tokens: 4_800,
+            history_tokens: 88_000,
+            files_tokens: 44_000,
+            tools_tokens: 12_000,
+            context_limit: 200_000,
+        };
+        self.upsert_thread(&t2)?;
+        self.append_chat_item(
+            &t2.id,
+            ChatItemKind::UserMessage {
+                text: "Verify `LeastLoaded` routing prefers the Mac Studio M4 over Tailscale when local CPU > 80%.".into(),
+            },
+        )?;
+
+        // Snoozed thread
+        let mut t3 = Thread::new(&mobile_proj.id, "iPhone 18 Pro layout audit", claude.clone(), "env-local");
+        t3.id = "thread-ios-audit".into();
+        t3.snooze(Utc::now() + Duration::hours(3));
+        self.upsert_thread(&t3)?;
+
+        // Settled thread
+        let mut t4 = Thread::new(&proj.id, "SQLite WAL persistence schema", codex, "env-local");
+        t4.id = "thread-sqlite".into();
+        t4.settle("All 11 tables migrated with bundled SQLite & round-trip tests passing.");
+        self.upsert_thread(&t4)?;
+
+        // Linked Environments
+        self.upsert_environment(&StoredEnvironment {
+            id: "env-local".into(),
+            name: "Local MacBook Pro".into(),
+            kind: "Local".into(),
+            host: "localhost".into(),
+            port: 22,
+            user: "seb".into(),
+            tags: vec!["macos".into(), "gpui".into(), "xcode".into(), "simctl".into()],
+            online: true,
+            cpu_pct: 24.0,
+            mem_pct: 48.0,
+            active_agents: 2,
+            latency_ms: 1,
+            pinned_project_id: Some(proj.id.clone()),
+        })?;
+        self.upsert_environment(&StoredEnvironment {
+            id: "env-ts-studio".into(),
+            name: "studio-m4.tailnet".into(),
+            kind: "Tailscale".into(),
+            host: "100.88.14.21".into(),
+            port: 22,
+            user: "seb".into(),
+            tags: vec!["macos".into(), "heavy-build".into(), "metal".into()],
+            online: true,
+            cpu_pct: 12.0,
+            mem_pct: 31.0,
+            active_agents: 0,
+            latency_ms: 11,
+            pinned_project_id: None,
+        })?;
+        self.upsert_environment(&StoredEnvironment {
+            id: "env-ssh-gpu".into(),
+            name: "dev-rig-linux".into(),
+            kind: "Ssh".into(),
+            host: "192.168.1.44".into(),
+            port: 22,
+            user: "builder".into(),
+            tags: vec!["linux".into(), "docker".into(), "gpu".into()],
+            online: true,
+            cpu_pct: 38.0,
+            mem_pct: 55.0,
+            active_agents: 1,
+            latency_ms: 4,
+            pinned_project_id: None,
+        })?;
+
+        // Running subagents for right-side Buddy
+        self.upsert_subagent(&StoredSubagent {
+            id: "sub-ui".into(),
+            thread_id: t1.id.clone(),
+            role: "Glass UI Auditor".into(),
+            model: "Gemini 4 Neon".into(),
+            env_id: "env-local".into(),
+            status: "Running".into(),
+            progress_pct: 72,
+            last_action: "Checking contrast ratios on blurred obsidian panels".into(),
+            elapsed_secs: 18,
+        })?;
+        self.upsert_subagent(&StoredSubagent {
+            id: "sub-rust".into(),
+            thread_id: t1.id.clone(),
+            role: "Worktree Verifier".into(),
+            model: "Claude Sonnet 4.5".into(),
+            env_id: "env-ts-studio".into(),
+            status: "Running".into(),
+            progress_pct: 45,
+            last_action: "Validating clean git worktree diff stat".into(),
+            elapsed_secs: 9,
+        })?;
+
+        // AGY Swarm roster
+        self.upsert_swarm_worker(&StoredSwarmWorker {
+            id: "sw-glass".into(),
+            name: "glass-ui".into(),
+            model: "Gemini 4 Neon".into(),
+            workspace: "share".into(),
+            state: "working".into(),
+            brief: "Own GPUI frosted-glass theme, rounded-square rail, and ASCII field".into(),
+            updated_at: Utc::now(),
+        })?;
+        self.upsert_swarm_worker(&StoredSwarmWorker {
+            id: "sw-net".into(),
+            name: "net-router".into(),
+            model: "GPT-5 Codex".into(),
+            workspace: "branch".into(),
+            state: "waiting".into(),
+            brief: "Own Tailscale discovery, SSH config import, and LoadBalancer scoring".into(),
+            updated_at: Utc::now(),
+        })?;
+        self.upsert_swarm_worker(&StoredSwarmWorker {
+            id: "sw-qa".into(),
+            name: "qa-sentinel".into(),
+            model: "Claude Sonnet 4.5".into(),
+            workspace: "inherit".into(),
+            state: "working".into(),
+            brief: "Run `cargo test --workspace` and report regressions to board".into(),
+            updated_at: Utc::now(),
+        })?;
+
+        // Teamwork Message Board
+        self.append_teamwork_post(&StoredTeamworkPost {
+            id: Uuid::new_v4().to_string(),
+            author: "coordinator".into(),
+            mentions: vec!["glass-ui".into(), "net-router".into()],
+            group_tag: Some("phase-1".into()),
+            body: "@glass-ui @net-router Please keep GPUI shell non-blocking while Tailscale status probes run asynchronously.".into(),
+            created_at: Utc::now() - Duration::minutes(6),
+        })?;
+        self.append_teamwork_post(&StoredTeamworkPost {
+            id: Uuid::new_v4().to_string(),
+            author: "net-router".into(),
+            mentions: vec!["coordinator".into()],
+            group_tag: Some("phase-1".into()),
+            body: "@coordinator Tailscale JSON parser and LeastLoaded balancer passed unit tests; standing by.".into(),
+            created_at: Utc::now() - Duration::minutes(3),
+        })?;
+        self.append_teamwork_post(&StoredTeamworkPost {
+            id: Uuid::new_v4().to_string(),
+            author: "glass-ui".into(),
+            mentions: vec!["qa-sentinel".into()],
+            group_tag: Some("ui".into()),
+            body: "@qa-sentinel Wired Context Circles, inline ModelSwitch dividers, and Design Mode attribute chips.".into(),
+            created_at: Utc::now() - Duration::minutes(1),
+        })?;
+
+        // Automations
+        self.upsert_automation(&StoredAutomation {
+            id: "auto-nightly-test".into(),
+            name: "Nightly Workspace Test & Clippy".into(),
+            trigger_kind: "Cron".into(),
+            schedule_expr: "0 2 * * *".into(),
+            action_kind: "RunShellCommand".into(),
+            action_payload: "cargo test --workspace".into(),
+            enabled: true,
+            last_run_at: Some(Utc::now() - Duration::hours(12)),
+            last_status: Some("Succeeded (0 failures)".into()),
+        })?;
+        self.upsert_automation(&StoredAutomation {
+            id: "auto-tailscale-sync".into(),
+            name: "Refresh Tailscale & SSH Health".into(),
+            trigger_kind: "Interval".into(),
+            schedule_expr: "*/5 * * * *".into(),
+            action_kind: "SyncEnvironments".into(),
+            action_payload: "tailscale status --json".into(),
+            enabled: true,
+            last_run_at: Some(Utc::now() - Duration::minutes(4)),
+            last_status: Some("3 nodes online".into()),
+        })?;
+        self.upsert_automation(&StoredAutomation {
+            id: "auto-build-heal".into(),
+            name: "On Build Fail -> Delegate Fixer".into(),
+            trigger_kind: "OnBuildFail".into(),
+            schedule_expr: "event:build_fail".into(),
+            action_kind: "LaunchSubagent".into(),
+            action_payload: "Inspect compiler diagnostic and propose minimal patch".into(),
+            enabled: false,
+            last_run_at: None,
+            last_status: None,
+        })?;
+
+        // Usage Meters
+        self.upsert_usage_meter(&UsageMeter {
+            provider: ProviderKind::Agy,
+            label: "Antigravity".into(),
+            tokens_used: 420_000,
+            tokens_limit: 1_000_000,
+            cost_usd: 3.15,
+            window_label: "5h window".into(),
+        })?;
+        self.upsert_usage_meter(&UsageMeter {
+            provider: ProviderKind::ClaudeCode,
+            label: "Claude Code".into(),
+            tokens_used: 680_000,
+            tokens_limit: 1_000_000,
+            cost_usd: 5.40,
+            window_label: "daily quota".into(),
+        })?;
+        self.upsert_usage_meter(&UsageMeter {
+            provider: ProviderKind::Codex,
+            label: "Codex CLI".into(),
+            tokens_used: 195_000,
+            tokens_limit: 1_000_000,
+            cost_usd: 1.80,
+            window_label: "daily quota".into(),
+        })?;
+
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_seed_and_crud() {
+        let store = AthenaStore::open_in_memory().unwrap();
+        assert!(store.seed_demo_workspace_if_empty("/tmp/athena").unwrap());
+        assert!(!store.seed_demo_workspace_if_empty("/tmp/athena").unwrap());
+
+        let projects = store.list_projects().unwrap();
+        assert_eq!(projects.len(), 2);
+
+        let threads = store.list_threads(Some("proj-athena")).unwrap();
+        assert_eq!(threads.len(), 3);
+
+        let items = store.list_chat_items("thread-glass-shell").unwrap();
+        assert_eq!(items.len(), 4);
+
+        let envs = store.list_environments().unwrap();
+        assert_eq!(envs.len(), 3);
+
+        let posts = store.list_teamwork_posts().unwrap();
+        assert_eq!(posts.len(), 3);
+
+        let msg = QueuedMessage {
+            id: Uuid::new_v4().to_string(),
+            thread_id: "thread-glass-shell".into(),
+            prompt: "Also add Cmd+J terminal shortcut".into(),
+            mode: FollowUpMode::Queue,
+            created_at: Utc::now(),
+            dispatched: false,
+        };
+        store.enqueue_follow_up(&msg).unwrap();
+        let pending = store.list_pending_follow_ups("thread-glass-shell").unwrap();
+        assert_eq!(pending.len(), 1);
+        store.mark_follow_up_dispatched(&msg.id).unwrap();
+        assert!(
+            store
+                .list_pending_follow_ups("thread-glass-shell")
+                .unwrap()
+                .is_empty()
+        );
+
+        // Phase 2 store checks: kv_settings, usage delta, delete helpers
+        store.set_setting("ascii_preset", "Circuit").unwrap();
+        assert_eq!(store.get_setting("ascii_preset").unwrap().as_deref(), Some("Circuit"));
+
+        store.record_usage_delta(ProviderKind::Agy, 5_000, 0.25).unwrap();
+        let meters = store.list_usage_meters().unwrap();
+        let agy_meter = meters.iter().find(|m| m.provider == ProviderKind::Agy).unwrap();
+        assert_eq!(agy_meter.tokens_used, 425_000);
+
+        store.delete_automation("auto-nightly-test").unwrap();
+        assert_eq!(store.list_automations().unwrap().len(), 2);
+
+        store.clear_demo_data().unwrap();
+        assert!(store.list_projects().unwrap().is_empty());
+    }
+}

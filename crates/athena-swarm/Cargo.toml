@@ -1,0 +1,15 @@
+[package]
+name = "athena-swarm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+athena-agents = { path = "../athena-agents" }
+athena-core = { path = "../athena-core" }
+athena-git = { path = "../athena-git" }
+chrono.workspace = true
+serde.workspace = true
+tokio.workspace = true
+uuid.workspace = true

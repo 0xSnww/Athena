@@ -1,0 +1,27 @@
+[package]
+name = "athena-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "athena-app"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+athena-agents = { path = "../athena-agents" }
+athena-automation = { path = "../athena-automation" }
+athena-browser = { path = "../athena-browser" }
+athena-core = { path = "../athena-core" }
+athena-env = { path = "../athena-env" }
+athena-git = { path = "../athena-git" }
+athena-store = { path = "../athena-store" }
+athena-swarm = { path = "../athena-swarm" }
+athena-terminal = { path = "../athena-terminal" }
+chrono.workspace = true
+dirs.workspace = true
+gpui-kit.workspace = true
+raw-window-handle.workspace = true
+tokio.workspace = true
+uuid.workspace = true

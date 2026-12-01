@@ -1,0 +1,12 @@
+[package]
+name = "athena-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+athena-core = { path = "../athena-core" }
+portable-pty.workspace = true
+tokio.workspace = true
+vt100.workspace = true

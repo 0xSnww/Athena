@@ -1,0 +1,5 @@
+/target/
+.athena-worktrees/
+*.db
+*.db-wal
+*.db-shm

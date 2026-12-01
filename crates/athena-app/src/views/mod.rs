@@ -1,0 +1,14 @@
+pub mod automations;
+pub mod browser;
+pub mod buddy;
+pub mod chat;
+pub mod command_palette;
+pub mod devices;
+pub mod diff;
+pub mod environments;
+pub mod rail;
+pub mod settings;
+pub mod sidebar;
+pub mod swarm;
+pub mod terminal_drawer;
+pub mod worktrees;
