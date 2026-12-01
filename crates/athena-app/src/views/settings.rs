@@ -173,6 +173,116 @@ pub fn render_settings(
             })),
         );
 
+    let daemon_mcp_url = ws
+        .embedded_daemon
+        .as_ref()
+        .map(|d| d.mcp_url())
+        .unwrap_or_else(|| "Embedded daemon offline".into());
+
+    let daemon_card = glass_card()
+        .p(px(14.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(AthenaTheme::text_primary())
+                        .child("Athena Daemon & Built-In MCP Server"),
+                )
+                .child(status_badge(
+                    if ws.remote_daemon_url.is_some() {
+                        "Remote Daemon Active"
+                    } else if ws.embedded_daemon.is_some() {
+                        "Local Daemon Live · 23 MCP Tools"
+                    } else {
+                        "Offline"
+                    },
+                    AthenaTheme::status_emerald(),
+                )),
+        )
+        .child(
+            div()
+                .font_family("Menlo")
+                .text_xs()
+                .text_color(AthenaTheme::accent_cyan())
+                .child(format!("Auto-injected MCP Endpoint: {daemon_mcp_url}")),
+        )
+        .children(ws.remote_daemon_url.as_ref().map(|url| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_xs()
+                        .text_color(AthenaTheme::status_emerald())
+                        .child(format!("Connected Remote Daemon: {url}")),
+                )
+                .child(
+                    glass_pill_btn(
+                        "disc-remote-daemon",
+                        "Disconnect",
+                        false,
+                        Some(AthenaTheme::status_rose()),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.disconnect_remote_daemon(cx);
+                    })),
+                )
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .px(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(AthenaTheme::shell_bg())
+                        .border_1()
+                        .border_color(AthenaTheme::border_hairline())
+                        .child(
+                            Input::new(&ws.remote_daemon_url_input)
+                                .appearance(false)
+                                .bordered(false),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(180.0))
+                        .px(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(AthenaTheme::shell_bg())
+                        .border_1()
+                        .border_color(AthenaTheme::border_hairline())
+                        .child(
+                            Input::new(&ws.remote_daemon_token_input)
+                                .appearance(false)
+                                .bordered(false),
+                        ),
+                )
+                .child(
+                    glass_pill_btn(
+                        "conn-remote-daemon",
+                        "⇄ Connect Remote",
+                        true,
+                        Some(AthenaTheme::accent_indigo()),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.connect_remote_daemon(window, cx);
+                    })),
+                ),
+        );
+
     let bundle_card = glass_card()
         .p(px(14.0))
         .flex()
@@ -182,14 +292,14 @@ pub fn render_settings(
             div()
                 .text_sm()
                 .text_color(AthenaTheme::text_primary())
-                .child("macOS App Packaging"),
+                .child("macOS App Packaging & Release Verification"),
         )
         .child(
             div()
                 .font_family("Menlo")
                 .text_xs()
                 .text_color(AthenaTheme::text_secondary())
-                .child("./scripts/bundle_macos.sh  ->  builds dist/Athena.app"),
+                .child("./scripts/release_check.sh && ./scripts/bundle_macos.sh  ->  dist/Athena.app"),
         );
 
     div()
@@ -200,6 +310,7 @@ pub fn render_settings(
         .flex_col()
         .gap(px(12.0))
         .child(appearance_card)
+        .child(daemon_card)
         .child(keychain_card)
         .child(bundle_card)
         .into_any_element()

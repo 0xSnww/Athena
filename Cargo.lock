@@ -514,6 +514,7 @@ dependencies = [
  "athena-automation",
  "athena-browser",
  "athena-core",
+ "athena-daemon",
  "athena-env",
  "athena-git",
  "athena-store",
@@ -523,6 +524,7 @@ dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
  "raw-window-handle",
+ "serde_json",
  "tokio",
  "uuid",
 ]
@@ -547,6 +549,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "tokio",
  "uuid",
  "wry",
 ]
@@ -636,6 +639,7 @@ name = "athena-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "athena-agents",
  "athena-browser",
  "athena-core",
  "athena-git",
@@ -693,6 +697,7 @@ dependencies = [
  "anyhow",
  "athena-agents",
  "athena-core",
+ "athena-daemon",
  "athena-env",
  "athena-git",
  "athena-store",
@@ -700,6 +705,7 @@ dependencies = [
  "chrono",
  "crossterm",
  "ratatui",
+ "tokio",
  "uuid",
 ]
 

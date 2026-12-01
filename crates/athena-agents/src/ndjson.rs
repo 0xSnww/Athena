@@ -29,6 +29,21 @@ pub fn parse_stream_json_line(provider: ProviderKind, raw_line: &str) -> Vec<Age
 
     let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match ev_type {
+        "system" | "thread.started" | "turn.started" => {}
+        "rate_limit" | "rate_limit_event" | "usage_limit" | "quota_exceeded" => {
+            if let Some((reset_at, message)) = classify_usage_limit(&val) {
+                events.push(AgentEvent::UsageLimit { reset_at, message });
+            }
+        }
+        "error" | "turn.failed" => {
+            if let Some((reset_at, message)) = classify_usage_limit(&val) {
+                events.push(AgentEvent::UsageLimit { reset_at, message });
+            } else {
+                let message = extract_error_message(&val)
+                    .unwrap_or_else(|| format!("{} stream error", provider.display_name()));
+                events.push(AgentEvent::Error(message));
+            }
+        }
         // Claude / Agy stream-json assistant turn or delta
         "assistant" => {
             if let Some(content) = val
@@ -147,7 +162,21 @@ pub fn parse_stream_json_line(provider: ProviderKind, raw_line: &str) -> Vec<Age
             });
         }
         "result" => {
-            if let Some(text) = val.get("result").and_then(|v| v.as_str()) {
+            let is_error = val
+                .get("is_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_error {
+                if let Some((reset_at, message)) = classify_usage_limit(&val) {
+                    events.push(AgentEvent::UsageLimit { reset_at, message });
+                } else {
+                    let message = extract_error_message(&val)
+                        .unwrap_or_else(|| format!("{} turn failed", provider.display_name()));
+                    events.push(AgentEvent::Error(message));
+                }
+            } else if let Some(text) = val.get("result").and_then(|v| v.as_str())
+                && !text.is_empty()
+            {
                 events.push(AgentEvent::TextDelta(text.to_string()));
             }
             if let Some(usage) = val.get("usage") {
@@ -170,7 +199,7 @@ pub fn parse_stream_json_line(provider: ProviderKind, raw_line: &str) -> Vec<Age
                 });
             }
         }
-        // Codex `exec --json` events: item.completed, turn.completed
+        // Codex `exec --json` events: item.completed, item.updated
         "item.completed" | "item.updated" => {
             if let Some(item) = val.get("item") {
                 let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -209,7 +238,9 @@ pub fn parse_stream_json_line(provider: ProviderKind, raw_line: &str) -> Vec<Age
             }
         }
         _ => {
-            if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
+            if let Some((reset_at, message)) = classify_usage_limit(&val) {
+                events.push(AgentEvent::UsageLimit { reset_at, message });
+            } else if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
                 events.push(AgentEvent::TextDelta(delta.to_string()));
             } else if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
                 events.push(AgentEvent::TextDelta(text.to_string()));
@@ -220,6 +251,203 @@ pub fn parse_stream_json_line(provider: ProviderKind, raw_line: &str) -> Vec<Age
     }
 
     events
+}
+
+/// Classifies structured JSON wire events representing provider rate limits, usage caps,
+/// quota exhaustion, or HTTP 429 responses into `(reset_at, message)`.
+pub fn classify_usage_limit(val: &Value) -> Option<(Option<String>, String)> {
+    let ev_type = val
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // Claude emits informational `rate_limit_event` updates with `status: "allowed"`; ignore those.
+    if ev_type == "rate_limit_event"
+        && val
+            .get("rate_limit_info")
+            .and_then(|info| info.get("status"))
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("allowed"))
+    {
+        return None;
+    }
+
+    let err_obj = val.get("error").unwrap_or(&Value::Null);
+    let info_obj = val.get("rate_limit_info").unwrap_or(&Value::Null);
+
+    let status_code = [
+        val.get("status"),
+        val.get("status_code"),
+        val.get("code"),
+        err_obj.get("status"),
+        err_obj.get("status_code"),
+        err_obj.get("code"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_u64);
+
+    let code_str = [
+        val.get("code"),
+        val.get("error_code"),
+        err_obj.get("code"),
+        err_obj.get("type"),
+        err_obj.get("status"),
+        info_obj.get("status"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_str)
+    .unwrap_or("")
+    .to_ascii_lowercase();
+
+    let message = extract_error_message(val).unwrap_or_default();
+    let msg_lower = message.to_ascii_lowercase();
+
+    let explicit_type = matches!(
+        ev_type.as_str(),
+        "rate_limit" | "rate_limit_event" | "usage_limit" | "quota_exceeded"
+    );
+    let is_limit = explicit_type
+        || status_code == Some(429)
+        || is_usage_limit_signal(&code_str)
+        || is_usage_limit_signal(&msg_lower);
+
+    if !is_limit {
+        return None;
+    }
+
+    let reset_at = extract_reset_at(val)
+        .or_else(|| extract_reset_at(err_obj))
+        .or_else(|| extract_reset_at(info_obj))
+        .or_else(|| err_obj.get("details").and_then(extract_reset_at));
+
+    let final_msg = if message.trim().is_empty() {
+        "Provider rate or usage limit reached".to_string()
+    } else {
+        message
+    };
+
+    Some((reset_at, final_msg))
+}
+
+/// Classifies an HTTP response status, optional `Retry-After` header, and raw response body
+/// into `(reset_at, message)` when it represents a rate limit, quota exhaustion, or HTTP 429.
+pub fn classify_usage_limit_text(
+    status_code: Option<u16>,
+    retry_after_header: Option<&str>,
+    raw_body: &str,
+) -> Option<(Option<String>, String)> {
+    let header_reset = retry_after_header
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.chars().all(|c| c.is_ascii_digit()) {
+                format!("{s}s")
+            } else {
+                s.to_string()
+            }
+        });
+
+    if let Ok(val) = serde_json::from_str::<Value>(raw_body.trim())
+        && let Some((json_reset, msg)) = classify_usage_limit(&val)
+    {
+        return Some((json_reset.or(header_reset), msg));
+    }
+
+    let lower = raw_body.to_ascii_lowercase();
+    if status_code == Some(429) || is_usage_limit_signal(&lower) {
+        let msg = if raw_body.trim().is_empty() {
+            match status_code {
+                Some(code) => format!("HTTP {code}: provider rate or usage limit reached"),
+                None => "Provider rate or usage limit reached".to_string(),
+            }
+        } else {
+            raw_body.trim().to_string()
+        };
+        return Some((header_reset, msg));
+    }
+
+    None
+}
+
+fn is_usage_limit_signal(text: &str) -> bool {
+    text.contains("rate_limit_exceeded")
+        || text.contains("rate_limit_error")
+        || text.contains("rate_limit")
+        || text.contains("rate limit")
+        || text.contains("usage_limit")
+        || text.contains("usage limit")
+        || text.contains("quota_exceeded")
+        || text.contains("quota exceeded")
+        || text.contains("insufficient_quota")
+        || text.contains("resource_exhausted")
+        || text.contains("too_many_requests")
+        || text.contains("too many requests")
+        || text.contains("http 429")
+        || text == "429"
+        || text == "rejected"
+}
+
+fn extract_reset_at(v: &Value) -> Option<String> {
+    for key in [
+        "reset_at",
+        "resets_at",
+        "resetsAt",
+        "resetAt",
+        "retry_after",
+        "retryAfter",
+    ] {
+        if let Some(raw) = v.get(key) {
+            if let Some(s) = raw.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            } else if let Some(n) = raw.as_u64() {
+                if key.eq_ignore_ascii_case("retry_after") || key.eq_ignore_ascii_case("retryAfter")
+                {
+                    return Some(format!("{n}s"));
+                }
+                return Some(n.to_string());
+            } else if let Some(f) = raw.as_f64() {
+                if key.eq_ignore_ascii_case("retry_after") || key.eq_ignore_ascii_case("retryAfter")
+                {
+                    return Some(format!("{}s", f.ceil() as u64));
+                }
+                return Some(f.to_string());
+            }
+        }
+    }
+    if let Some(ms) = v
+        .get("retry_after_ms")
+        .or_else(|| v.get("retryAfterMs"))
+        .and_then(|v| v.as_u64())
+    {
+        return Some(format!("{}s", ms.div_ceil(1000)));
+    }
+    None
+}
+
+fn extract_error_message(val: &Value) -> Option<String> {
+    val.get("error")
+        .and_then(|e| {
+            e.as_str()
+                .or_else(|| e.get("message").and_then(|m| m.as_str()))
+                .or_else(|| e.get("detail").and_then(|m| m.as_str()))
+        })
+        .or_else(|| {
+            val.get("rate_limit_info")
+                .and_then(|i| i.get("message"))
+                .and_then(|m| m.as_str())
+        })
+        .or_else(|| val.get("message").and_then(|m| m.as_str()))
+        .or_else(|| val.get("result").and_then(|m| m.as_str()))
+        .or_else(|| val.get("detail").and_then(|m| m.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn summarize_json(v: &Value) -> String {
@@ -278,5 +506,43 @@ mod tests {
                 ..
             } if request_id == "req-9" && tool_name == "Bash"
         ));
+    }
+
+    #[test]
+    fn classifies_rate_limit_and_usage_limit_events() {
+        let claude_rl = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":"2026-12-01T18:00:00Z","message":"5-hour Claude usage limit reached"}}"#;
+        let evs = parse_stream_json_line(ProviderKind::ClaudeCode, claude_rl);
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            &evs[0],
+            AgentEvent::UsageLimit {
+                reset_at: Some(ts),
+                message,
+            } if ts == "2026-12-01T18:00:00Z" && message.contains("5-hour Claude usage limit")
+        ));
+
+        // Informational `allowed` status should not emit UsageLimit.
+        let claude_ok = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":"2026-12-01T18:00:00Z"}}"#;
+        assert!(parse_stream_json_line(ProviderKind::ClaudeCode, claude_ok).is_empty());
+
+        let codex_rl = r#"{"type":"error","error":{"code":"rate_limit_exceeded","message":"Too many requests","retry_after":45}}"#;
+        let codex_evs = parse_stream_json_line(ProviderKind::Codex, codex_rl);
+        assert_eq!(codex_evs.len(), 1);
+        assert!(matches!(
+            &codex_evs[0],
+            AgentEvent::UsageLimit {
+                reset_at: Some(ts),
+                message,
+            } if ts == "45s" && message.contains("Too many requests")
+        ));
+
+        let http_429 = classify_usage_limit_text(
+            Some(429),
+            Some("30"),
+            r#"{"error":{"type":"rate_limit_error","message":"RPM exceeded"}}"#,
+        )
+        .expect("expected 429 classification");
+        assert_eq!(http_429.0.as_deref(), Some("30s"));
+        assert_eq!(http_429.1, "RPM exceeded");
     }
 }

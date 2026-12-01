@@ -5,8 +5,8 @@ use athena_core::BuildState;
 use athena_terminal::TerminalColor;
 use gpui_kit::component::input::Input;
 use gpui_kit::{
-    AnyElement, Context, Hsla, IntoElement, ParentElement, Rgba, StatefulInteractiveElement,
-    Styled, Window, div, px,
+    AnyElement, Context, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Rgba, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 fn terminal_color_to_hsla(color: TerminalColor, fallback: Hsla) -> Hsla {
@@ -45,9 +45,10 @@ fn terminal_color_to_hsla(color: TerminalColor, fallback: Hsla) -> Hsla {
 
 pub fn render_terminal_drawer(
     ws: &AthenaWorkspace,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<AthenaWorkspace>,
 ) -> AnyElement {
+    let pty_focused = ws.pty_focus_handle.is_focused(window);
     let build_bar = if ws.terminal_tab == TerminalTab::BuildProgress {
         ws.active_build.as_ref().map(|b| {
             let color = match b.state {
@@ -252,15 +253,33 @@ pub fn render_terminal_drawer(
         .children(build_bar)
         .child(
             div()
+                .id("pty-viewport-focus")
+                .track_focus(&ws.pty_focus_handle)
                 .flex_1()
                 .p(px(8.0))
                 .rounded(px(8.0))
                 .bg(AthenaTheme::shell_bg())
                 .border_1()
-                .border_color(AthenaTheme::border_hairline())
+                .border_color(if pty_focused && ws.terminal_tab == TerminalTab::InteractivePty {
+                    AthenaTheme::accent_cyan()
+                } else {
+                    AthenaTheme::border_hairline()
+                })
                 .overflow_hidden()
                 .font_family("Menlo")
                 .text_xs()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.pty_focus_handle, cx);
+                        cx.notify();
+                    }),
+                )
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if this.terminal_tab == TerminalTab::InteractivePty {
+                        this.handle_pty_key_down(ev, cx);
+                    }
+                }))
                 .child(body_view),
         )
         .child(

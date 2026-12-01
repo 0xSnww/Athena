@@ -1,17 +1,21 @@
 use athena_agents::{
     AgentEvent, AgentRunner, AgentTurnHandle, CliDetector, ContextHandoffBuilder,
     DEFAULT_HANDOFF_TOKEN_BUDGET, DetectedCli, FollowUpDispatch, FollowUpQueueController,
-    ModelManifest, ModelSwitcher, SecretStore, TurnRequest,
+    ModelManifest, ModelSwitcher, OrchestrationInstructionContext, SecretStore, TurnExtras,
+    TurnRequest, build_orchestration_sections, build_system_prompt,
 };
 use athena_automation::{AutomationAction, AutomationRule, AutomationScheduler, TriggerKind};
 use athena_browser::{
     BrowserState, DesignAnnotation, DeviceEmulatorManager, DevicePreset, EmbeddedWebView,
-    EmulatorDevice,
+    EmulatorDevice, PreviewBridge, PreviewCommand, PreviewStatusSnapshot, SimulatorFrameStream,
 };
 use athena_core::{
     ApprovalDecision, AsciiPreset, BuildState, ChatItem, ChatItemKind, ModelRef, PermissionMode,
     Project, ProviderCapabilities, ProviderKind, QueuedMessage, TerminalBuildProgress, Thread,
     ThreadStatus, UsageMeter, default_username,
+};
+use athena_daemon::{
+    AthenaDaemon, DaemonClient, DaemonConfig, DaemonEvent, DaemonRequest, DaemonServerHandle,
 };
 use athena_env::{
     Environment, EnvironmentHealth, EnvironmentKind, LoadBalancePolicy, LoadBalancer,
@@ -28,8 +32,9 @@ use athena_store::{
     StoredEnvironment, StoredReviewComment, StoredSubagent, StoredSwarmWorker, StoredTeamworkPost,
 };
 use athena_swarm::{
-    BuddyMood, SwarmExecEvent, SwarmExecutionEngine, SwarmRunHandle, SwarmWorker,
-    SwarmWorkerState, SwarmWorkspaceMode, TeamworkPost, derive_buddy_mood, extract_mentions,
+    BuddyMood, SubagentLaunchOptions, SwarmExecEvent, SwarmExecutionEngine, SwarmRunHandle,
+    SwarmWorker, SwarmWorkerState, SwarmWorkspaceMode, TeamworkPost, derive_buddy_mood,
+    extract_mentions,
 };
 use athena_terminal::{
     CommandOutputHub, CommandRunner, InteractivePtySession, PerThreadTerminalManager,
@@ -37,8 +42,9 @@ use athena_terminal::{
 };
 use chrono::{Duration, Timelike, Utc};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::{AppContext, Context, Entity, Subscription, Window};
+use gpui_kit::{AppContext, Context, Entity, FocusHandle, KeyDownEvent, Subscription, Window};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
@@ -136,6 +142,13 @@ pub struct AthenaWorkspace {
     pub repo_root: PathBuf,
     ui_tx: mpsc::UnboundedSender<UiWakeEvent>,
 
+    // Embedded local AthenaDaemon (/mcp, /ws, /api/rpc, /api/preview/proxy) + optional Remote Daemon
+    pub embedded_daemon: Option<DaemonServerHandle>,
+    pub preview_bridge: PreviewBridge,
+    pub remote_daemon_client: Option<DaemonClient>,
+    pub remote_daemon_url: Option<String>,
+    pub pty_focus_handle: FocusHandle,
+
     // Navigation & visual toggles
     pub center_view: CenterView,
     pub ascii_preset: AsciiPreset,
@@ -211,6 +224,8 @@ pub struct AthenaWorkspace {
     pub devices: Vec<EmulatorDevice>,
     pub design_annotations: Vec<StoredDesignAnnotation>,
     pub sim_screenshot_path: Option<PathBuf>,
+    pub sim_stream: Option<SimulatorFrameStream>,
+    pub sim_last_frame_counter: u64,
 
     // GPUI InputStates
     pub composer_input: Entity<InputState>,
@@ -221,6 +236,8 @@ pub struct AthenaWorkspace {
     pub ssh_alias_input: Entity<InputState>,
     pub ssh_host_input: Entity<InputState>,
     pub ssh_user_input: Entity<InputState>,
+    pub remote_daemon_url_input: Entity<InputState>,
+    pub remote_daemon_token_input: Entity<InputState>,
     pub project_path_input: Entity<InputState>,
     pub commit_msg_input: Entity<InputState>,
     pub pr_title_input: Entity<InputState>,
@@ -300,6 +317,12 @@ impl AthenaWorkspace {
             cx.new(|cx| InputState::new(window, cx).placeholder("host / Tailscale IP"));
         let ssh_user_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("user (default: OS user)"));
+        let remote_daemon_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("http://studio-m4.tailnet:7337 (remote athena daemon)")
+        });
+        let remote_daemon_token_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional bearer token"));
         let project_path_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/git/repo"));
         let commit_msg_input =
@@ -386,6 +409,54 @@ impl AthenaWorkspace {
         ));
 
         let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiWakeEvent>();
+        let preview_bridge = PreviewBridge::new();
+        let pty_focus_handle = cx.focus_handle();
+
+        // Boot embedded local AthenaDaemon on 127.0.0.1:0 with per-session bearer auth + live MCP!
+        let daemon_token = format!("athena-{}", Uuid::new_v4());
+        let daemon_cfg = DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            repo_root: repo_root.clone(),
+            bearer_token: Some(daemon_token),
+            max_permission_mode: PermissionMode::FullAccess,
+            enable_scheduler: false,
+            preview_bridge: Some(preview_bridge.clone()),
+            use_live_cli: saved_live_cli,
+        };
+        let embedded_daemon = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind(daemon_cfg.bind_addr)
+                .await
+                .ok()?;
+            AthenaDaemon::new(store.clone(), daemon_cfg)
+                .ok()?
+                .start_on_listener(listener)
+                .await
+                .ok()
+        });
+        if let Some(ref daemon_handle) = embedded_daemon {
+            let mut daemon_rx = daemon_handle.daemon().subscribe_events();
+            let tx_daemon = ui_tx.clone();
+            runtime.spawn(async move {
+                while let Ok(ev) = daemon_rx.recv().await {
+                    match ev {
+                        DaemonEvent::SubagentUpdated { .. } => {
+                            let _ = tx_daemon.send(UiWakeEvent::SwarmUpdated);
+                        }
+                        DaemonEvent::TurnCompleted { thread_id, .. }
+                        | DaemonEvent::CheckpointCaptured { thread_id, .. } => {
+                            let _ = tx_daemon.send(UiWakeEvent::AgentTimelineUpdated { thread_id });
+                        }
+                        DaemonEvent::UsageLimit { message, .. } => {
+                            let _ = tx_daemon.send(UiWakeEvent::StatusBanner(format!(
+                                "Usage limit: {message}"
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+
         let project_config = AthenaProjectConfig::load_from_repo(&repo_root);
         let default_wt = project_config
             .as_ref()
@@ -412,6 +483,11 @@ impl AthenaWorkspace {
             runtime: runtime.clone(),
             repo_root: repo_root.clone(),
             ui_tx: ui_tx.clone(),
+            embedded_daemon,
+            preview_bridge,
+            remote_daemon_client: None,
+            remote_daemon_url: None,
+            pty_focus_handle,
             center_view: CenterView::Chat,
             ascii_preset: saved_ascii,
             show_buddy: true,
@@ -470,6 +546,8 @@ impl AthenaWorkspace {
             devices: Vec::new(),
             design_annotations: Vec::new(),
             sim_screenshot_path: None,
+            sim_stream: None,
+            sim_last_frame_counter: 0,
             composer_input,
             browser_url_input,
             annotation_input,
@@ -478,6 +556,8 @@ impl AthenaWorkspace {
             ssh_alias_input,
             ssh_host_input,
             ssh_user_input,
+            remote_daemon_url_input,
+            remote_daemon_token_input,
             project_path_input,
             commit_msg_input,
             pr_title_input,
@@ -867,6 +947,169 @@ impl AthenaWorkspace {
         }
         if view == CenterView::Worktrees {
             self.refresh_worktrees_async();
+        }
+        if view != CenterView::Devices
+            && let Some(stream) = self.sim_stream.take()
+        {
+            stream.stop();
+        }
+        cx.notify();
+    }
+
+    pub fn active_mcp_endpoint(&self) -> (Option<String>, Option<String>) {
+        if let Some(d) = &self.embedded_daemon {
+            (
+                Some(d.mcp_url()),
+                d.bearer_token().map(str::to_string),
+            )
+        } else {
+            (None, None)
+        }
+    }
+
+    pub fn handle_pty_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(pty) = self.active_pty_session() else {
+            return;
+        };
+        let ks = &ev.keystroke;
+        if ks.modifiers.platform {
+            // Let macOS Cmd shortcuts bubble up (Cmd+J, Cmd+K, Cmd+1..8, Cmd+Q)
+            return;
+        }
+        let bytes: Option<Vec<u8>> = if ks.modifiers.control {
+            match ks.key.as_str() {
+                "c" => Some(vec![0x03]),
+                "d" => Some(vec![0x04]),
+                "l" => Some(vec![0x0c]),
+                "z" => Some(vec![0x1a]),
+                "a" => Some(vec![0x01]),
+                "e" => Some(vec![0x05]),
+                "u" => Some(vec![0x15]),
+                _ => None,
+            }
+        } else {
+            match ks.key.as_str() {
+                "enter" => Some(b"\r".to_vec()),
+                "backspace" => Some(vec![0x7f]),
+                "tab" => Some(b"\t".to_vec()),
+                "escape" => Some(vec![0x1b]),
+                "up" => Some(b"\x1b[A".to_vec()),
+                "down" => Some(b"\x1b[B".to_vec()),
+                "right" => Some(b"\x1b[C".to_vec()),
+                "left" => Some(b"\x1b[D".to_vec()),
+                "space" => Some(b" ".to_vec()),
+                _ => ks
+                    .key_char
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.as_bytes().to_vec()),
+            }
+        };
+
+        if let Some(raw) = bytes {
+            let _ = pty.write_bytes(&raw);
+            cx.notify();
+        }
+    }
+
+    pub fn connect_remote_daemon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self
+            .remote_daemon_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if url.is_empty() {
+            return;
+        }
+        let token = self
+            .remote_daemon_token_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let token_opt = if token.is_empty() { None } else { Some(token) };
+        let client = DaemonClient::new(url.clone(), token_opt);
+        self.remote_daemon_client = Some(client.clone());
+        self.remote_daemon_url = Some(url.clone());
+        self.remote_daemon_url_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.remote_daemon_token_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+
+        let ui_tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            match client.health().await {
+                Ok(h) => {
+                    let _ = ui_tx.send(UiWakeEvent::StatusBanner(format!(
+                        "Connected remote daemon {} ({} · MCP={})",
+                        url, h.capabilities.host_name, h.capabilities.mcp_enabled
+                    )));
+                    if let Ok(mut ws_rx) = client.subscribe_events().await {
+                        while let Some(ev) = ws_rx.recv().await {
+                            match ev {
+                                DaemonEvent::TextDelta { thread_id, delta } => {
+                                    let _ = ui_tx.send(UiWakeEvent::AgentTextDelta {
+                                        thread_id,
+                                        delta,
+                                    });
+                                }
+                                DaemonEvent::TurnCompleted { thread_id, .. } => {
+                                    let _ = ui_tx.send(UiWakeEvent::AgentTurnFinished {
+                                        thread_id,
+                                        error: None,
+                                        refresh_diff: false,
+                                    });
+                                }
+                                DaemonEvent::SubagentUpdated { .. } => {
+                                    let _ = ui_tx.send(UiWakeEvent::SwarmUpdated);
+                                }
+                                DaemonEvent::UsageLimit { message, .. } => {
+                                    let _ = ui_tx.send(UiWakeEvent::StatusBanner(format!(
+                                        "Remote usage limit: {message}"
+                                    )));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = ui_tx.send(UiWakeEvent::StatusBanner(format!(
+                        "Remote daemon health failed: {e}"
+                    )));
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    pub fn disconnect_remote_daemon(&mut self, cx: &mut Context<Self>) {
+        self.remote_daemon_client = None;
+        self.remote_daemon_url = None;
+        self.status_banner = Some("Switched back to local embedded Athena daemon".into());
+        cx.notify();
+    }
+
+    pub fn toggle_device_live_stream(&mut self, udid: &str, cx: &mut Context<Self>) {
+        if let Some(existing) = self.sim_stream.take() {
+            let same = existing.udid() == udid;
+            existing.stop();
+            if same {
+                self.status_banner = Some("Stopped live simulator stream".into());
+                cx.notify();
+                return;
+            }
+        }
+        match SimulatorFrameStream::start(udid, None) {
+            Ok(stream) => {
+                self.sim_last_frame_counter = 0;
+                self.sim_stream = Some(stream);
+                self.status_banner = Some(format!("Streaming live simulator frames ({udid})"));
+            }
+            Err(e) => {
+                self.status_banner = Some(format!("Live stream note: {e}"));
+            }
         }
         cx.notify();
     }
@@ -1358,6 +1601,50 @@ impl AthenaWorkspace {
         let thread_id = thread.id.clone();
         let ui_tx = self.ui_tx.clone();
 
+        let (mcp_server_url, mcp_bearer_token) = self.active_mcp_endpoint();
+
+        // If connected to a remote AthenaDaemon, forward turn execution remotely!
+        if let Some(remote_client) = self.remote_daemon_client.clone() {
+            let tid_r = thread_id.clone();
+            let prompt_r = prompt.clone();
+            let ui_tx_r = ui_tx.clone();
+            self.runtime.spawn(async move {
+                let rpc_req = DaemonRequest::SendTurn {
+                    thread_id: tid_r.clone(),
+                    prompt: prompt_r,
+                    permission_mode: Some(perm_mode),
+                    use_live_cli: use_live,
+                };
+                match remote_client.rpc(&rpc_req).await {
+                    Ok(_) => {
+                        let _ = ui_tx_r.send(UiWakeEvent::StatusBanner(
+                            "Dispatched turn on remote Athena daemon".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = ui_tx_r.send(UiWakeEvent::StatusBanner(format!(
+                            "Remote RPC failed: {e}"
+                        )));
+                    }
+                }
+            });
+            self.reload_active_thread_items();
+            cx.notify();
+            return;
+        }
+
+        // Build T3-Code-style orchestration & delegation instructions + live MCP injection!
+        let mut instr_ctx = OrchestrationInstructionContext::for_model(&model, perm_mode);
+        instr_ctx.has_athena_mcp = mcp_server_url.is_some();
+        instr_ctx.thread_id = Some(thread_id.clone());
+        instr_ctx.worktree_branch = thread.worktree_branch.clone();
+        instr_ctx.has_browser_tools = mcp_server_url.is_some();
+        instr_ctx.has_device_tools = mcp_server_url.is_some();
+        instr_ctx.is_delegated_child = false;
+        instr_ctx.mcp_cli_fallback = Some("athena mcp-call".into());
+        let instruction_sections = build_orchestration_sections(&instr_ctx);
+        let system_instructions = build_system_prompt(&instr_ctx);
+
         let req = TurnRequest {
             model: model.clone(),
             prompt,
@@ -1367,12 +1654,20 @@ impl AthenaWorkspace {
             history_prefix,
             conversation_messages,
             use_live_cli: use_live,
-            mcp_server_url: None,
+            mcp_server_url,
+        };
+        let extras = TurnExtras {
+            mcp_bearer_token,
+            system_instructions,
+            instruction_sections,
+            instruction_context: Some(instr_ctx),
+            is_delegated_child: false,
+            provider_instance: None,
         };
 
         let mut handle = self
             .runtime
-            .block_on(async { AgentRunner::start_turn_with_request(req) });
+            .block_on(async { AgentRunner::start_turn_configured(req, extras) });
         let mut rx = std::mem::replace(
             &mut handle.rx,
             tokio::sync::mpsc::unbounded_channel().1,
@@ -1500,6 +1795,13 @@ impl AthenaWorkspace {
                             t.mark_provider_seen_seq(model.provider, item.seq);
                             let _ = store.upsert_thread(&t);
                         }
+                    }
+                    AgentEvent::UsageLimit { reset_at, message } => {
+                        let note = match reset_at {
+                            Some(r) => format!("Usage limit reached ({message}) · resets {r}"),
+                            None => format!("Usage limit reached ({message})"),
+                        };
+                        final_err = Some(note);
                     }
                     AgentEvent::Error(err) => {
                         final_err = Some(err);
@@ -1717,17 +2019,23 @@ impl AthenaWorkspace {
             "As `{role_owned}`, audit the current workspace changes and summarize key observations concisely."
         );
 
+        let (mcp_url, mcp_token) = self.active_mcp_endpoint();
+        let repo_root_opt = Some(self.repo_root.clone());
         let mut run_handle = self.runtime.block_on(async {
-            SwarmExecutionEngine::spawn_subagent_controlled(
-                sub_id.clone(),
-                role_owned.clone(),
+            SwarmExecutionEngine::spawn_subagent_with_options(SubagentLaunchOptions {
+                subagent_id: sub_id.clone(),
+                role: role_owned.clone(),
                 prompt,
-                model_name.clone(),
+                model_name: model_name.clone(),
                 cwd,
-                parent_perm,
-                parent_perm,
-                use_live,
-            )
+                permission_mode: parent_perm,
+                max_permission_ceiling: parent_perm,
+                use_live_cli: use_live,
+                mcp_server_url: mcp_url,
+                mcp_bearer_token: mcp_token,
+                isolation_worktree: false,
+                repo_root: repo_root_opt,
+            })
         });
         let mut rx = std::mem::replace(
             &mut run_handle.rx,
@@ -2495,8 +2803,18 @@ impl AthenaWorkspace {
         if let Some(tab) = self.browser_state.active_tab_mut() {
             tab.url = url.clone();
         }
+        // If connected to a remote AthenaDaemon and navigating to localhost, route via loopback preview proxy!
+        let effective_url = if let Some(remote) = &self.remote_daemon_client
+            && (url.starts_with("http://localhost")
+                || url.starts_with("http://127.0.0.1")
+                || url.starts_with("http://[::1]"))
+        {
+            remote.preview_proxy_url(&url)
+        } else {
+            url
+        };
         if let Some(wv) = &self.webview {
-            let _ = wv.navigate(&url);
+            let _ = wv.navigate(&effective_url);
         }
         cx.notify();
     }
@@ -2970,9 +3288,53 @@ impl AthenaWorkspace {
         }
     }
 
-    /// Lightweight tick ONLY for interactive PTY refresh, visible WebView IPC, and 30s cron evaluation.
+    /// Lightweight tick ONLY for interactive PTY refresh, visible WebView IPC, PreviewBridge, live sim stream & 30s cron.
     fn tick_interactive_surfaces(&mut self, tick: u32, cx: &mut Context<Self>) {
         let mut changed = false;
+
+        // Sync Take Control override & drain agent PreviewBridge MCP commands!
+        self.preview_bridge.sync_from_state(&self.browser_state);
+        for req in self.preview_bridge.try_drain() {
+            if let Some(wv) = &self.webview {
+                if let PreviewCommand::Navigate { ref url } = req.command {
+                    self.browser_state.url = url.clone();
+                    if let Some(tab) = self.browser_state.active_tab_mut() {
+                        tab.url = url.clone();
+                    }
+                    changed = true;
+                }
+                wv.dispatch_preview_request(req, &self.browser_state);
+            } else {
+                match &req.command {
+                    PreviewCommand::GetStatus => {
+                        let snap = PreviewStatusSnapshot::from_browser_state(&self.browser_state);
+                        req.respond_ok(
+                            serde_json::to_value(snap).unwrap_or(serde_json::Value::Null),
+                        );
+                    }
+                    PreviewCommand::Navigate { url } => {
+                        if let Some(rejection) =
+                            PreviewBridge::check_control_for_state(&self.browser_state, &req.command)
+                        {
+                            req.respond(rejection);
+                        } else {
+                            let target = url.clone();
+                            self.browser_state.url = target.clone();
+                            if let Some(tab) = self.browser_state.active_tab_mut() {
+                                tab.url = target.clone();
+                            }
+                            req.respond_ok(serde_json::json!({ "navigated": target }));
+                            changed = true;
+                        }
+                    }
+                    _ => {
+                        req.respond_error(
+                            "In-app Browser WebView is not mounted yet — open the Browser view first.",
+                        );
+                    }
+                }
+            }
+        }
 
         if self.center_view == CenterView::Browser
             && let Some(wv) = &self.webview
@@ -2990,6 +3352,20 @@ impl AthenaWorkspace {
                     self.browser_state.console_logs.drain(0..excess);
                 }
                 changed = true;
+            }
+        }
+
+        // Poll live iOS Simulator frame stream when viewing Devices!
+        if self.center_view == CenterView::Devices
+            && let Some(stream) = &self.sim_stream
+        {
+            let count = stream.frame_counter();
+            if count > self.sim_last_frame_counter {
+                self.sim_last_frame_counter = count;
+                if let Some(path) = stream.latest_frame_path() {
+                    self.sim_screenshot_path = Some(path);
+                    changed = true;
+                }
             }
         }
 

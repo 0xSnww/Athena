@@ -1,16 +1,20 @@
 pub mod acp;
 pub mod api;
 pub mod handoff;
+pub mod instructions;
 pub mod keychain;
 pub mod manifest;
 pub mod ndjson;
+pub mod replay;
 
 pub use acp::*;
 pub use api::*;
 pub use handoff::*;
+pub use instructions::*;
 pub use keychain::*;
 pub use manifest::*;
 pub use ndjson::*;
+pub use replay::*;
 
 use athena_core::{
     ApprovalDecision, FollowUpMode, ModelRef, PermissionMode, ProviderCapabilities, ProviderKind,
@@ -19,10 +23,10 @@ use athena_core::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
@@ -98,6 +102,10 @@ pub enum AgentEvent {
         output_tokens: u32,
         cost_usd: f64,
     },
+    UsageLimit {
+        reset_at: Option<String>,
+        message: String,
+    },
     Completed {
         full_text: String,
         tokens_est: u32,
@@ -130,6 +138,95 @@ impl AgentTurnHandle {
     }
 }
 
+/// Multi-account provider instance isolation configuration.
+/// Allows running isolated binaries, config homes (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `HOME`),
+/// custom environment variables, and stripping ambient API keys so multiple accounts never
+/// cross-contaminate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderInstanceConfig {
+    pub instance_id: String,
+    pub provider: ProviderKind,
+    pub display_name: String,
+    pub binary_path: Option<String>,
+    pub home_dir: Option<PathBuf>,
+    pub env_overrides: BTreeMap<String, String>,
+    pub strip_ambient_keys: bool,
+}
+
+const AMBIENT_API_KEY_VARS: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"];
+
+impl ProviderInstanceConfig {
+    /// Resolves the executable path/name to invoke, falling back to `default_bin`.
+    pub fn resolve_binary<'a>(&'a self, default_bin: &'a str) -> &'a str {
+        self.binary_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_bin)
+    }
+
+    /// Returns the provider-specific config-home environment variable overridden by `home_dir`.
+    pub fn home_env_var(&self) -> &'static str {
+        match self.provider {
+            ProviderKind::ClaudeCode => "CLAUDE_CONFIG_DIR",
+            ProviderKind::Codex => "CODEX_HOME",
+            _ => "HOME",
+        }
+    }
+
+    /// Returns the list of ambient API key environment variables stripped before spawning.
+    pub fn stripped_env_keys(&self) -> &'static [&'static str] {
+        if self.strip_ambient_keys {
+            AMBIENT_API_KEY_VARS
+        } else {
+            &[]
+        }
+    }
+
+    /// Computes the final environment variables that will be injected into a spawned subprocess
+    /// (`home_dir` mapped to its provider-specific home var, plus explicit `env_overrides`).
+    pub fn effective_env_overrides(&self) -> BTreeMap<String, String> {
+        let mut envs = BTreeMap::new();
+        if let Some(ref home) = self.home_dir {
+            envs.insert(
+                self.home_env_var().to_string(),
+                home.display().to_string(),
+            );
+        }
+        for (k, v) in &self.env_overrides {
+            envs.insert(k.clone(), v.clone());
+        }
+        envs
+    }
+
+    /// Applies ambient-key stripping, config home isolation, and explicit overrides to a
+    /// `tokio::process::Command` before spawning.
+    pub fn apply_to_tokio_command(&self, cmd: &mut tokio::process::Command) {
+        for key in self.stripped_env_keys() {
+            cmd.env_remove(key);
+        }
+        for (k, v) in self.effective_env_overrides() {
+            cmd.env(k, v);
+        }
+    }
+
+    /// Resolves a direct HTTP API key for this provider instance, respecting `env_overrides`
+    /// and `strip_ambient_keys`.
+    pub fn resolve_direct_api_key(&self, provider: ProviderKind) -> Option<String> {
+        if let Some(var) = SecretStore::env_var_name(provider)
+            && let Some(val) = self.env_overrides.get(var)
+            && !val.trim().is_empty()
+        {
+            return Some(val.trim().to_string());
+        }
+        if self.strip_ambient_keys {
+            None
+        } else {
+            SecretStore::get_api_key(provider)
+        }
+    }
+}
+
 /// Full configuration for starting an agent turn across CLI harnesses or direct HTTP SSE APIs.
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
@@ -142,6 +239,197 @@ pub struct TurnRequest {
     pub conversation_messages: Vec<(String, String)>,
     pub use_live_cli: bool,
     pub mcp_server_url: Option<String>,
+}
+
+impl TurnRequest {
+    /// Convenience constructor with sensible defaults.
+    pub fn new(model: ModelRef, prompt: impl Into<String>, cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            model,
+            prompt: prompt.into(),
+            cwd: cwd.into(),
+            conversation_id: None,
+            permission_mode: PermissionMode::FullAccess,
+            history_prefix: None,
+            conversation_messages: Vec::new(),
+            use_live_cli: false,
+            mcp_server_url: None,
+        }
+    }
+}
+
+/// Backwards-compatible extension payload for `AgentRunner::start_turn_configured` carrying
+/// MCP bearer auth, orchestration instructions, delegated-child policy, and multi-account
+/// provider instance isolation.
+#[derive(Debug, Clone, Default)]
+pub struct TurnExtras {
+    pub mcp_bearer_token: Option<String>,
+    pub system_instructions: Option<String>,
+    pub instruction_sections: Vec<String>,
+    pub instruction_context: Option<OrchestrationInstructionContext>,
+    pub is_delegated_child: bool,
+    pub provider_instance: Option<ProviderInstanceConfig>,
+}
+
+impl TurnExtras {
+    /// Resolves the effective orchestration instruction context, synthesizing a minimal
+    /// child-guard context when `is_delegated_child` is set without an explicit context.
+    pub fn effective_instruction_context(
+        &self,
+        req: &TurnRequest,
+        effective_mode: PermissionMode,
+    ) -> Option<OrchestrationInstructionContext> {
+        if let Some(mut ctx) = self.instruction_context.clone() {
+            if self.is_delegated_child {
+                ctx.is_delegated_child = true;
+            }
+            if req.mcp_server_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+                ctx.has_athena_mcp = true;
+            }
+            return Some(ctx);
+        }
+        if self.is_delegated_child {
+            let mut ctx = OrchestrationInstructionContext::for_model(&req.model, effective_mode);
+            ctx.is_delegated_child = true;
+            ctx.has_athena_mcp = req
+                .mcp_server_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty());
+            return Some(ctx);
+        }
+        None
+    }
+
+    /// Resolves the flattened system prompt string for Claude `--append-system-prompt`,
+    /// Direct API native system fields, or Codex `developer_instructions`.
+    pub fn effective_system_prompt(
+        &self,
+        req: &TurnRequest,
+        effective_mode: PermissionMode,
+    ) -> Option<String> {
+        if let Some(ref sys) = self.system_instructions
+            && !sys.trim().is_empty()
+        {
+            return Some(sys.clone());
+        }
+        let non_empty: Vec<&str> = self
+            .instruction_sections
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !non_empty.is_empty() {
+            return Some(non_empty.join("\n\n"));
+        }
+        self.effective_instruction_context(req, effective_mode)
+            .and_then(|ctx| build_system_prompt(&ctx))
+    }
+
+    /// Resolves modular `< 3,800`-byte instruction sections for Codex `additionalContext`.
+    pub fn effective_sections(
+        &self,
+        req: &TurnRequest,
+        effective_mode: PermissionMode,
+    ) -> Vec<String> {
+        if !self.instruction_sections.is_empty() {
+            return self
+                .instruction_sections
+                .iter()
+                .flat_map(|s| split_to_budgeted_sections(s))
+                .collect();
+        }
+        if let Some(ctx) = self.effective_instruction_context(req, effective_mode) {
+            return build_orchestration_sections(&ctx);
+        }
+        if let Some(ref sys) = self.system_instructions {
+            return split_to_budgeted_sections(sys);
+        }
+        Vec::new()
+    }
+}
+
+/// RAII temporary MCP configuration file guard for Claude Code `--mcp-config <path>`.
+/// Automatically removes the file (which may contain a bearer token) when dropped.
+#[derive(Debug)]
+pub struct TempMcpConfigFile {
+    path: PathBuf,
+}
+
+impl TempMcpConfigFile {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempMcpConfigFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Builds the Claude Code `--mcp-config` JSON object for the Athena HTTP MCP server.
+pub fn build_claude_mcp_config_json(url: &str, bearer_token: Option<&str>) -> Value {
+    let mut server = json!({
+        "type": "http",
+        "url": url,
+    });
+    if let Some(token) = bearer_token
+        && !token.trim().is_empty()
+        && let Some(obj) = server.as_object_mut()
+    {
+        obj.insert(
+            "headers".to_string(),
+            json!({
+                "Authorization": format!("Bearer {}", token.trim())
+            }),
+        );
+    }
+    json!({
+        "mcpServers": {
+            "athena": server
+        }
+    })
+}
+
+/// Writes a temporary Claude Code MCP configuration JSON file with owner-only permissions
+/// on Unix and returns an RAII drop guard that deletes the file when the turn finishes.
+pub fn write_claude_mcp_config(
+    url: &str,
+    bearer_token: Option<&str>,
+) -> Result<TempMcpConfigFile, String> {
+    let payload = build_claude_mcp_config_json(url, bearer_token);
+    let body = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("Failed to serialize MCP config JSON: {e}"))?;
+    let path = std::env::temp_dir().join(format!("athena-mcp-{}.json", Uuid::new_v4()));
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("Failed to create temp MCP config `{}`: {e}", path.display()))?;
+        file.write_all(body.as_bytes())
+            .map_err(|e| format!("Failed to write temp MCP config `{}`: {e}", path.display()))?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, body)
+            .map_err(|e| format!("Failed to write temp MCP config `{}`: {e}", path.display()))?;
+    }
+
+    Ok(TempMcpConfigFile { path })
+}
+
+#[derive(Debug)]
+enum CliTurnError {
+    Cancelled(String),
+    UsageLimit,
+    Failed(String),
 }
 
 /// Dispatches prompts to local CLI harnesses (`agy`, `claude`, `codex`), direct HTTP SSE APIs,
@@ -178,6 +466,13 @@ impl AgentRunner {
     /// Starts an agent turn with full permission mode, cross-provider handoff prefix,
     /// multi-turn direct API history, and interactive approval forwarding.
     pub fn start_turn_with_request(req: TurnRequest) -> AgentTurnHandle {
+        Self::start_turn_configured(req, TurnExtras::default())
+    }
+
+    /// Starts an agent turn with extended configuration (`TurnExtras`): MCP bearer auth,
+    /// orchestration system/ACP/Codex instructions, delegated-child policy, and isolated
+    /// multi-account `ProviderInstanceConfig`.
+    pub fn start_turn_configured(req: TurnRequest, extras: TurnExtras) -> AgentTurnHandle {
         let (tx, rx) = mpsc::unbounded_channel();
         let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<String>();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -197,16 +492,27 @@ impl AgentRunner {
             });
             let _ = tx.send(AgentEvent::PermissionModeApplied(effective_mode));
 
+            if *cancel_rx.borrow() {
+                let _ = tx.send(AgentEvent::Error("Turn cancelled by user".into()));
+                return;
+            }
+
             if req.use_live_cli {
                 match req.model.provider {
                     ProviderKind::AnthropicApi
                     | ProviderKind::OpenAiApi
                     | ProviderKind::GeminiApi
                     | ProviderKind::Ollama => {
-                        let key = SecretStore::get_api_key(req.model.provider);
+                        let key = match extras.provider_instance.as_ref() {
+                            Some(inst) => inst.resolve_direct_api_key(req.model.provider),
+                            None => SecretStore::get_api_key(req.model.provider),
+                        };
                         let messages = build_direct_api_messages(&req, &dispatched_prompt);
-                        match DirectApiRunner::stream_conversation(
+                        let system_prompt =
+                            extras.effective_system_prompt(&req, effective_mode);
+                        match DirectApiRunner::stream_conversation_inner(
                             &req.model,
+                            system_prompt.as_deref(),
                             &messages,
                             key,
                             &tx,
@@ -227,20 +533,30 @@ impl AgentRunner {
                                 });
                                 return;
                             }
-                            Err(e) => {
+                            Err(DirectApiError::UsageLimit { .. }) => {
+                                // `AgentEvent::UsageLimit` was already emitted; settle cleanly.
+                                return;
+                            }
+                            Err(DirectApiError::Cancelled) => {
+                                let _ = tx.send(AgentEvent::Error("Turn cancelled by user".into()));
+                                return;
+                            }
+                            Err(DirectApiError::Other(e)) => {
                                 let _ = tx.send(AgentEvent::Error(e));
                                 return;
                             }
                         }
                     }
-                    _ if Self::cli_available(req.model.provider) => {
+                    _ if Self::cli_available_for_instance(
+                        req.model.provider,
+                        extras.provider_instance.as_ref(),
+                    ) =>
+                    {
                         match Self::run_cli_ndjson(
-                            &req.model,
+                            &req,
+                            &extras,
                             &dispatched_prompt,
-                            &req.cwd,
-                            req.conversation_id.as_deref(),
                             effective_mode,
-                            req.mcp_server_url.as_deref(),
                             &tx,
                             &mut steer_rx,
                             &mut cancel_rx,
@@ -257,7 +573,15 @@ impl AgentRunner {
                                 return;
                             }
                             Ok(_) => {}
-                            Err(err) => {
+                            Err(CliTurnError::UsageLimit) => {
+                                // `AgentEvent::UsageLimit` was already emitted; settle cleanly.
+                                return;
+                            }
+                            Err(CliTurnError::Cancelled(msg)) => {
+                                let _ = tx.send(AgentEvent::Error(msg));
+                                return;
+                            }
+                            Err(CliTurnError::Failed(err)) => {
                                 if *cancel_rx.borrow() {
                                     let _ = tx.send(AgentEvent::Error(err));
                                     return;
@@ -322,13 +646,28 @@ impl AgentRunner {
         Self::start_turn(model, prompt, cwd, None, use_live_cli).rx
     }
 
-    fn cli_available(provider: ProviderKind) -> bool {
-        let bin = match provider {
-            ProviderKind::Agy => "agy",
-            ProviderKind::ClaudeCode => "claude",
-            ProviderKind::Codex => "codex",
-            _ => return false,
+    fn default_cli_binary(provider: ProviderKind) -> Option<&'static str> {
+        match provider {
+            ProviderKind::Agy => Some("agy"),
+            ProviderKind::ClaudeCode => Some("claude"),
+            ProviderKind::Codex => Some("codex"),
+            _ => None,
+        }
+    }
+
+    fn cli_available_for_instance(
+        provider: ProviderKind,
+        instance: Option<&ProviderInstanceConfig>,
+    ) -> bool {
+        let Some(default_bin) = Self::default_cli_binary(provider) else {
+            return false;
         };
+        let bin = instance
+            .map(|inst| inst.resolve_binary(default_bin))
+            .unwrap_or(default_bin);
+        if bin.contains(std::path::MAIN_SEPARATOR) || bin.contains('/') {
+            return Path::new(bin).is_file();
+        }
         Command::new("which")
             .arg(bin)
             .output()
@@ -336,8 +675,8 @@ impl AgentRunner {
             .unwrap_or(false)
     }
 
-    fn agy_supports_acp() -> bool {
-        Command::new("agy")
+    fn agy_supports_acp(bin: &str) -> bool {
+        Command::new(bin)
             .arg("--help")
             .output()
             .ok()
@@ -349,8 +688,8 @@ impl AgentRunner {
             .unwrap_or(false)
     }
 
-    fn codex_supports_app_server() -> bool {
-        Command::new("codex")
+    fn codex_supports_app_server(bin: &str) -> bool {
+        Command::new(bin)
             .args(["app-server", "--help"])
             .output()
             .map(|o| o.status.success())
@@ -359,89 +698,152 @@ impl AgentRunner {
 
     #[allow(clippy::too_many_arguments)]
     async fn run_cli_ndjson(
-        model: &ModelRef,
+        req: &TurnRequest,
+        extras: &TurnExtras,
         prompt: &str,
-        cwd: &Path,
-        conversation_id: Option<&str>,
         permission_mode: PermissionMode,
-        mcp_server_url: Option<&str>,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         steer_rx: &mut mpsc::UnboundedReceiver<String>,
         cancel_rx: &mut watch::Receiver<bool>,
         approval_rx: &mut mpsc::UnboundedReceiver<(String, ApprovalDecision)>,
-    ) -> Result<String, String> {
+    ) -> Result<String, CliTurnError> {
+        if *cancel_rx.borrow() {
+            return Err(CliTurnError::Cancelled("Turn cancelled by user".into()));
+        }
+
+        let model = &req.model;
+        let cwd = &req.cwd;
+        let conversation_id = req.conversation_id.as_deref();
+        let mcp_server_url = req.mcp_server_url.as_deref();
+        let mcp_bearer_token = extras.mcp_bearer_token.as_deref();
+        let provider_instance = extras.provider_instance.as_ref();
+        let system_prompt = extras.effective_system_prompt(req, permission_mode);
+        let instruction_sections = extras.effective_sections(req, permission_mode);
+        let instruction_context = extras.effective_instruction_context(req, permission_mode);
+
         // 1. Prefer native ACP JSON-RPC 2.0 when `agy --acp` is supported.
-        if model.provider == ProviderKind::Agy && Self::agy_supports_acp() {
-            let opts = AcpTurnOptions::for_agy(
-                cwd.to_path_buf(),
-                Some(model.model_id.clone()),
-                conversation_id.map(str::to_string),
-                permission_mode,
-                mcp_server_url.map(str::to_string),
-            );
-            match run_acp_turn(opts, prompt, tx, steer_rx, cancel_rx, approval_rx).await {
-                Ok(text) if !text.trim().is_empty() => return Ok(text),
-                Err(e) if *cancel_rx.borrow() => return Err(e),
-                Err(e) => {
-                    let _ = tx.send(AgentEvent::ToolNotice(format!(
-                        "ACP fallback to stream-json: {e}"
-                    )));
+        if model.provider == ProviderKind::Agy {
+            let agy_bin = provider_instance
+                .map(|inst| inst.resolve_binary("agy"))
+                .unwrap_or("agy");
+            if Self::agy_supports_acp(agy_bin) {
+                let mut opts = AcpTurnOptions::for_agy(
+                    cwd.to_path_buf(),
+                    Some(model.model_id.clone()),
+                    conversation_id.map(str::to_string),
+                    permission_mode,
+                    mcp_server_url.map(str::to_string),
+                );
+                opts.program = agy_bin.to_string();
+                opts.mcp_bearer_token = mcp_bearer_token.map(str::to_string);
+                opts.instruction_context = instruction_context.clone();
+                opts.provider_instance = provider_instance.cloned();
+
+                match run_acp_turn(opts, prompt, tx, steer_rx, cancel_rx, approval_rx).await {
+                    Ok(text) if !text.trim().is_empty() => return Ok(text),
+                    Err(e) if *cancel_rx.borrow() => return Err(CliTurnError::Cancelled(e)),
+                    Err(e) => {
+                        let _ = tx.send(AgentEvent::ToolNotice(format!(
+                            "ACP fallback to stream-json: {e}"
+                        )));
+                    }
+                    Ok(_) => {}
                 }
-                Ok(_) => {}
             }
         }
 
         // 2. Prefer `codex app-server` JSON-RPC when available, falling back to `codex exec --json`.
-        if model.provider == ProviderKind::Codex && Self::codex_supports_app_server() {
-            match Self::run_codex_app_server(
-                model,
-                prompt,
-                cwd,
-                conversation_id,
-                permission_mode,
-                tx,
-                steer_rx,
-                cancel_rx,
-                approval_rx,
-            )
-            .await
-            {
-                Ok(text) if !text.trim().is_empty() => return Ok(text),
-                Err(e) if *cancel_rx.borrow() => return Err(e),
-                Err(e) => {
-                    let _ = tx.send(AgentEvent::ToolNotice(format!(
-                        "Codex app-server fallback to `codex exec --json`: {e}"
-                    )));
+        if model.provider == ProviderKind::Codex {
+            let codex_bin = provider_instance
+                .map(|inst| inst.resolve_binary("codex"))
+                .unwrap_or("codex");
+            if Self::codex_supports_app_server(codex_bin) {
+                match Self::run_codex_app_server(
+                    codex_bin,
+                    model,
+                    prompt,
+                    cwd,
+                    conversation_id,
+                    permission_mode,
+                    mcp_server_url,
+                    mcp_bearer_token,
+                    &instruction_sections,
+                    provider_instance,
+                    tx,
+                    steer_rx,
+                    cancel_rx,
+                    approval_rx,
+                )
+                .await
+                {
+                    Ok(text) if !text.trim().is_empty() => return Ok(text),
+                    Err(CliTurnError::Cancelled(e)) => return Err(CliTurnError::Cancelled(e)),
+                    Err(CliTurnError::UsageLimit) => return Err(CliTurnError::UsageLimit),
+                    Err(CliTurnError::Failed(e)) => {
+                        let _ = tx.send(AgentEvent::ToolNotice(format!(
+                            "Codex app-server fallback to `codex exec --json`: {e}"
+                        )));
+                    }
+                    Ok(_) => {}
                 }
-                Ok(_) => {}
             }
         }
 
         // 3. Bidirectional stream-json (Agy / Claude Code) or `codex exec --json`.
+        if *cancel_rx.borrow() {
+            return Err(CliTurnError::Cancelled("Turn cancelled by user".into()));
+        }
+
         let mut uses_stream_stdin = false;
+        let mut _claude_mcp_guard: Option<TempMcpConfigFile> = None;
+
         let mut cmd = match model.provider {
             ProviderKind::Agy => {
                 uses_stream_stdin = true;
-                let mut c = tokio::process::Command::new("agy");
+                let bin = provider_instance
+                    .map(|inst| inst.resolve_binary("agy"))
+                    .unwrap_or("agy");
+                let mut c = tokio::process::Command::new(bin);
                 c.args(build_agy_stream_args(&model.model_id, conversation_id));
                 c
             }
             ProviderKind::ClaudeCode => {
                 uses_stream_stdin = true;
-                let mut c = tokio::process::Command::new("claude");
-                c.args(build_claude_args(
+                let bin = provider_instance
+                    .map(|inst| inst.resolve_binary("claude"))
+                    .unwrap_or("claude");
+                if let Some(url) = mcp_server_url
+                    && !url.trim().is_empty()
+                {
+                    let guard = write_claude_mcp_config(url, mcp_bearer_token)
+                        .map_err(CliTurnError::Failed)?;
+                    _claude_mcp_guard = Some(guard);
+                }
+                let mut c = tokio::process::Command::new(bin);
+                c.args(build_claude_args_with_options(
                     &model.model_id,
                     conversation_id,
                     permission_mode,
+                    system_prompt.as_deref(),
+                    _claude_mcp_guard.as_ref().map(TempMcpConfigFile::path),
                 ));
                 c
             }
             ProviderKind::Codex => {
-                let mut c = tokio::process::Command::new("codex");
-                c.args(build_codex_exec_args(prompt, permission_mode));
+                let bin = provider_instance
+                    .map(|inst| inst.resolve_binary("codex"))
+                    .unwrap_or("codex");
+                let mut c = tokio::process::Command::new(bin);
+                c.args(build_codex_exec_args_with_options(
+                    prompt,
+                    permission_mode,
+                    mcp_server_url,
+                    mcp_bearer_token,
+                    system_prompt.as_deref(),
+                ));
                 c
             }
-            _ => return Err("not a CLI provider".into()),
+            _ => return Err(CliTurnError::Failed("not a CLI provider".into())),
         };
 
         cmd.current_dir(cwd)
@@ -452,9 +854,23 @@ impl AgentRunner {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(inst) = provider_instance {
+            inst.apply_to_tokio_command(&mut cmd);
+        }
 
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| CliTurnError::Failed(e.to_string()))?;
         let mut stdin_opt = child.stdin.take();
+        let mut turn_started = false;
+
+        // Early-stop gating: if cancellation arrived before dispatching the turn, abort & reap immediately.
+        if *cancel_rx.borrow() {
+            drop(stdin_opt);
+            reap_child(&mut child).await;
+            return Err(CliTurnError::Cancelled("Turn cancelled by user".into()));
+        }
+
         if let Some(stdin) = stdin_opt.as_mut() {
             let line = json!({
                 "type": "user",
@@ -463,18 +879,30 @@ impl AgentRunner {
             .to_string();
             let _ = stdin.write_all(format!("{line}\n").as_bytes()).await;
             let _ = stdin.flush().await;
+            turn_started = true;
         }
 
-        let stdout = child.stdout.take().ok_or("missing stdout")?;
+        let Some(stdout) = child.stdout.take() else {
+            drop(stdin_opt);
+            reap_child(&mut child).await;
+            return Err(CliTurnError::Failed("missing stdout".into()));
+        };
         let mut reader = BufReader::new(stdout).lines();
         let mut collected = String::new();
+        let mut saw_usage_limit = false;
 
         loop {
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
-                        let _ = child.start_kill();
-                        return Err("Turn cancelled by user".into());
+                        drop(stdin_opt);
+                        reap_child(&mut child).await;
+                        let reason = if turn_started {
+                            "Turn cancelled by user"
+                        } else {
+                            "Turn cancelled before start"
+                        };
+                        return Err(CliTurnError::Cancelled(reason.into()));
                     }
                 }
                 Some(steer_msg) = steer_rx.recv() => {
@@ -516,13 +944,16 @@ impl AgentRunner {
                 line_res = reader.next_line() => {
                     match line_res {
                         Ok(Some(line)) => {
+                            turn_started = true;
                             let is_result_line = serde_json::from_str::<Value>(&line)
                                 .ok()
                                 .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|t| t == "result"))
                                 .unwrap_or(false);
                             for ev in parse_stream_json_line(model.provider, &line) {
-                                if let AgentEvent::TextDelta(ref t) = ev {
-                                    collected.push_str(t);
+                                match &ev {
+                                    AgentEvent::TextDelta(t) => collected.push_str(t),
+                                    AgentEvent::UsageLimit { .. } => saw_usage_limit = true,
+                                    _ => {}
                                 }
                                 let _ = tx.send(ev);
                             }
@@ -532,246 +963,457 @@ impl AgentRunner {
                             }
                         }
                         Ok(None) => break,
-                        Err(e) => return Err(e.to_string()),
+                        Err(e) => {
+                            drop(stdin_opt);
+                            reap_child(&mut child).await;
+                            return Err(CliTurnError::Failed(e.to_string()));
+                        }
                     }
                 }
             }
         }
 
-        let status = child.wait().await.map_err(|e| e.to_string())?;
+        drop(stdin_opt);
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| CliTurnError::Failed(e.to_string()))?;
+        if saw_usage_limit && collected.trim().is_empty() {
+            return Err(CliTurnError::UsageLimit);
+        }
         if status.success() || !collected.trim().is_empty() {
             Ok(collected)
         } else {
-            Err(format!("CLI exited with {status}"))
+            Err(CliTurnError::Failed(format!("CLI exited with {status}")))
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn run_codex_app_server(
+        codex_bin: &str,
         model: &ModelRef,
         prompt: &str,
         cwd: &Path,
         conversation_id: Option<&str>,
         permission_mode: PermissionMode,
+        mcp_server_url: Option<&str>,
+        mcp_bearer_token: Option<&str>,
+        instruction_sections: &[String],
+        provider_instance: Option<&ProviderInstanceConfig>,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         steer_rx: &mut mpsc::UnboundedReceiver<String>,
         cancel_rx: &mut watch::Receiver<bool>,
         approval_rx: &mut mpsc::UnboundedReceiver<(String, ApprovalDecision)>,
-    ) -> Result<String, String> {
-        let mut cmd = tokio::process::Command::new("codex");
-        cmd.arg("app-server")
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+    ) -> Result<String, CliTurnError> {
+        if *cancel_rx.borrow() {
+            return Err(CliTurnError::Cancelled("Turn cancelled by user".into()));
+        }
+
+        let mut cmd = tokio::process::Command::new(codex_bin);
+        cmd.args(build_codex_mcp_config_args(
+            mcp_server_url,
+            mcp_bearer_token,
+        ))
+        .arg("app-server")
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        if let Some(inst) = provider_instance {
+            inst.apply_to_tokio_command(&mut cmd);
+        }
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("Failed to spawn `codex app-server`: {e}"))?;
-        let mut stdin = child.stdin.take().ok_or("codex app-server missing stdin")?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or("codex app-server missing stdout")?;
-        let mut reader = BufReader::new(stdout).lines();
-
-        let approval_policy = match permission_mode {
-            PermissionMode::Supervised => "on-request",
-            PermissionMode::AutoAcceptEdits | PermissionMode::Auto => "on-failure",
-            PermissionMode::FullAccess => "never",
+            .map_err(|e| CliTurnError::Failed(format!("Failed to spawn `codex app-server`: {e}")))?;
+        let Some(stdin) = child.stdin.take() else {
+            reap_child(&mut child).await;
+            return Err(CliTurnError::Failed("codex app-server missing stdin".into()));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            reap_child(&mut child).await;
+            return Err(CliTurnError::Failed(
+                "codex app-server missing stdout".into(),
+            ));
         };
 
-        // 1. initialize
-        write_jsonrpc_line(
-            &mut stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "clientInfo": { "name": "athena-ade", "version": env!("CARGO_PKG_VERSION") }
-                }
-            }),
+        let result = run_codex_app_server_exchange(
+            stdout,
+            stdin,
+            model,
+            prompt,
+            cwd,
+            conversation_id,
+            permission_mode,
+            instruction_sections,
+            tx,
+            steer_rx,
+            cancel_rx,
+            approval_rx,
         )
-        .await?;
+        .await;
 
-        // 2. thread/start or thread/resume
-        let thread_req = if let Some(tid) = conversation_id {
-            json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "thread/resume",
-                "params": { "threadId": tid }
-            })
+        if result.is_err() {
+            reap_child(&mut child).await;
         } else {
-            json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "thread/start",
-                "params": {
-                    "cwd": cwd.display().to_string(),
-                    "model": model.model_id,
-                    "approvalPolicy": approval_policy
-                }
-            })
-        };
-        write_jsonrpc_line(&mut stdin, &thread_req).await?;
+            let _ = child.wait().await;
+        }
+        result
+    }
+}
 
-        let mut thread_id = conversation_id.map(str::to_string);
-        let mut turn_started = false;
-        let mut collected = String::new();
-        let mut pending_rpc_ids: std::collections::HashMap<String, Value> =
-            std::collections::HashMap::new();
+/// Kills (best-effort) and awaits a spawned child process so no zombie process is ever left behind.
+async fn reap_child(child: &mut tokio::process::Child) {
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
 
-        loop {
-            tokio::select! {
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        if let Some(ref tid) = thread_id {
-                            let _ = write_jsonrpc_line(
-                                &mut stdin,
-                                &json!({
-                                    "jsonrpc": "2.0",
-                                    "method": "turn/interrupt",
-                                    "params": { "threadId": tid }
-                                }),
-                            ).await;
-                        }
-                        let _ = child.start_kill();
-                        return Err("Turn cancelled by user".into());
-                    }
-                }
-                Some(steer_msg) = steer_rx.recv() => {
-                    if let Some(ref tid) = thread_id {
+/// Runs a complete Codex `app-server` JSON-RPC 2.0 exchange over any bidirectional async stream.
+/// Supports `additionalContext` injection (< 4 KB per section), interactive approvals, mid-turn
+/// steer, usage-limit classification, and early-stop cancellation gating before `turn/start`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_codex_app_server_stream<R, W>(
+    reader: R,
+    writer: W,
+    model: &ModelRef,
+    prompt: &str,
+    cwd: &Path,
+    conversation_id: Option<&str>,
+    permission_mode: PermissionMode,
+    instruction_sections: &[String],
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    steer_rx: &mut mpsc::UnboundedReceiver<String>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    approval_rx: &mut mpsc::UnboundedReceiver<(String, ApprovalDecision)>,
+) -> Result<String, String>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_codex_app_server_exchange(
+        reader,
+        writer,
+        model,
+        prompt,
+        cwd,
+        conversation_id,
+        permission_mode,
+        instruction_sections,
+        tx,
+        steer_rx,
+        cancel_rx,
+        approval_rx,
+    )
+    .await
+    .map_err(|err| match err {
+        CliTurnError::Cancelled(msg) | CliTurnError::Failed(msg) => msg,
+        CliTurnError::UsageLimit => "Provider rate or usage limit reached".into(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_codex_app_server_exchange<R, W>(
+    reader: R,
+    mut stdin: W,
+    model: &ModelRef,
+    prompt: &str,
+    cwd: &Path,
+    conversation_id: Option<&str>,
+    permission_mode: PermissionMode,
+    instruction_sections: &[String],
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    steer_rx: &mut mpsc::UnboundedReceiver<String>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    approval_rx: &mut mpsc::UnboundedReceiver<(String, ApprovalDecision)>,
+) -> Result<String, CliTurnError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    if *cancel_rx.borrow() {
+        return Err(CliTurnError::Cancelled("Turn cancelled by user".into()));
+    }
+
+    let mut lines = BufReader::new(reader).lines();
+
+    let approval_policy = match permission_mode {
+        PermissionMode::Supervised => "on-request",
+        PermissionMode::AutoAcceptEdits | PermissionMode::Auto => "on-failure",
+        PermissionMode::FullAccess => "never",
+    };
+
+    // 1. initialize
+    write_jsonrpc_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": { "name": "athena-ade", "version": env!("CARGO_PKG_VERSION") }
+            }
+        }),
+    )
+    .await
+    .map_err(CliTurnError::Failed)?;
+
+    // 2. thread/start or thread/resume
+    let thread_req = if let Some(tid) = conversation_id {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "thread/resume",
+            "params": { "threadId": tid }
+        })
+    } else {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "thread/start",
+            "params": {
+                "cwd": cwd.display().to_string(),
+                "model": model.model_id,
+                "approvalPolicy": approval_policy
+            }
+        })
+    };
+    write_jsonrpc_line(&mut stdin, &thread_req)
+        .await
+        .map_err(CliTurnError::Failed)?;
+
+    let mut thread_id = conversation_id.map(str::to_string);
+    let mut turn_started = false;
+    let mut collected = String::new();
+    let mut pending_rpc_ids: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
+
+    loop {
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    if turn_started && let Some(ref tid) = thread_id {
                         let _ = write_jsonrpc_line(
                             &mut stdin,
                             &json!({
                                 "jsonrpc": "2.0",
-                                "method": "turn/steer",
-                                "params": {
-                                    "threadId": tid,
-                                    "input": [{ "type": "text", "text": steer_msg }]
-                                }
+                                "method": "turn/interrupt",
+                                "params": { "threadId": tid }
                             }),
                         ).await;
                     }
+                    let reason = if turn_started {
+                        "Turn cancelled by user"
+                    } else {
+                        "Turn cancelled before start"
+                    };
+                    return Err(CliTurnError::Cancelled(reason.into()));
                 }
-                Some((req_id, decision)) = approval_rx.recv() => {
-                    if let Some(rpc_id) = pending_rpc_ids.remove(&req_id) {
-                        let decision_str = match decision {
-                            ApprovalDecision::AllowOnce => "accept",
-                            ApprovalDecision::AllowSession => "acceptForSession",
-                            ApprovalDecision::Deny | ApprovalDecision::DenyWithFeedback(_) => "decline",
-                            ApprovalDecision::Pending => "cancel",
-                        };
-                        let _ = write_jsonrpc_line(
+            }
+            Some(steer_msg) = steer_rx.recv() => {
+                if turn_started && let Some(ref tid) = thread_id {
+                    let _ = write_jsonrpc_line(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "turn/steer",
+                            "params": {
+                                "threadId": tid,
+                                "input": [{ "type": "text", "text": steer_msg }]
+                            }
+                        }),
+                    ).await;
+                }
+            }
+            Some((req_id, decision)) = approval_rx.recv() => {
+                if let Some(rpc_id) = pending_rpc_ids.remove(&req_id) {
+                    let decision_str = match decision {
+                        ApprovalDecision::AllowOnce => "accept",
+                        ApprovalDecision::AllowSession => "acceptForSession",
+                        ApprovalDecision::Deny | ApprovalDecision::DenyWithFeedback(_) => "decline",
+                        ApprovalDecision::Pending => "cancel",
+                    };
+                    let _ = write_jsonrpc_line(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": { "decision": decision_str }
+                        }),
+                    ).await;
+                }
+            }
+            line_res = lines.next_line() => {
+                let Some(line) = line_res.map_err(|e| CliTurnError::Failed(e.to_string()))? else {
+                    break;
+                };
+                let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+
+                if msg.get("id").and_then(|v| v.as_u64()) == Some(2) && !turn_started {
+                    if let Some(err) = msg.get("error") {
+                        if let Some((reset_at, message)) = classify_usage_limit(&msg) {
+                            let _ = tx.send(AgentEvent::UsageLimit { reset_at, message });
+                            return Err(CliTurnError::UsageLimit);
+                        }
+                        return Err(CliTurnError::Failed(err.to_string()));
+                    }
+                    let tid = msg
+                        .get("result")
+                        .and_then(|r| {
+                            r.get("thread")
+                                .and_then(|t| t.get("id"))
+                                .or_else(|| r.get("threadId"))
+                        })
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .or_else(|| thread_id.clone());
+                    if let Some(tid_val) = tid {
+                        thread_id = Some(tid_val.clone());
+                        let _ = tx.send(AgentEvent::ConversationId(tid_val.clone()));
+                        if *cancel_rx.borrow() {
+                            return Err(CliTurnError::Cancelled(
+                                "Turn cancelled before start".into(),
+                            ));
+                        }
+                        let params = build_codex_turn_start_params(
+                            &tid_val,
+                            prompt,
+                            approval_policy,
+                            instruction_sections,
+                        );
+                        write_jsonrpc_line(
                             &mut stdin,
                             &json!({
                                 "jsonrpc": "2.0",
-                                "id": rpc_id,
-                                "result": { "decision": decision_str }
+                                "id": 3,
+                                "method": "turn/start",
+                                "params": params
                             }),
-                        ).await;
+                        )
+                        .await
+                        .map_err(CliTurnError::Failed)?;
+                        turn_started = true;
                     }
+                    continue;
                 }
-                line_res = reader.next_line() => {
-                    let Some(line) = line_res.map_err(|e| e.to_string())? else {
-                        break;
-                    };
-                    let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
-                        continue;
-                    };
 
-                    if msg.get("id").and_then(|v| v.as_u64()) == Some(2) && !turn_started {
-                        if let Some(err) = msg.get("error") {
-                            let _ = child.start_kill();
-                            return Err(err.to_string());
-                        }
-                        let tid = msg
-                            .get("result")
-                            .and_then(|r| r.get("thread").and_then(|t| t.get("id")).or_else(|| r.get("threadId")))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .or_else(|| thread_id.clone());
-                        if let Some(tid_val) = tid {
-                            thread_id = Some(tid_val.clone());
-                            let _ = tx.send(AgentEvent::ConversationId(tid_val.clone()));
-                            write_jsonrpc_line(
-                                &mut stdin,
-                                &json!({
-                                    "jsonrpc": "2.0",
-                                    "id": 3,
-                                    "method": "turn/start",
-                                    "params": {
-                                        "threadId": tid_val,
-                                        "input": [{ "type": "text", "text": prompt }],
-                                        "approvalPolicy": approval_policy
-                                    }
-                                }),
-                            ).await?;
-                            turn_started = true;
-                        }
-                        continue;
+                if msg.get("id").and_then(|v| v.as_u64()) == Some(3)
+                    && let Some(err) = msg.get("error")
+                {
+                    if let Some((reset_at, message)) = classify_usage_limit(&msg) {
+                        let _ = tx.send(AgentEvent::UsageLimit { reset_at, message });
+                        return Err(CliTurnError::UsageLimit);
                     }
+                    return Err(CliTurnError::Failed(err.to_string()));
+                }
 
-                    if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
-                        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                        match method {
-                            "item/agentMessage/delta" => {
-                                if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
-                                    collected.push_str(delta);
-                                    let _ = tx.send(AgentEvent::TextDelta(delta.to_string()));
-                                }
+                if let Some(method) = msg.get("method").and_then(|v| v.as_str()) {
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    match method {
+                        "item/agentMessage/delta" => {
+                            if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
+                                collected.push_str(delta);
+                                let _ = tx.send(AgentEvent::TextDelta(delta.to_string()));
                             }
-                            "item/commandExecution/requestApproval"
-                            | "item/fileChange/requestApproval" => {
-                                if let Some(rpc_id) = msg.get("id").cloned() {
-                                    let req_id = format!("codex-approval-{rpc_id}");
-                                    let summary = params
-                                        .get("command")
-                                        .or_else(|| params.get("reason"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or(method)
-                                        .to_string();
-                                    pending_rpc_ids.insert(req_id.clone(), rpc_id);
-                                    let _ = tx.send(AgentEvent::ApprovalRequested {
-                                        request_id: req_id,
-                                        tool_name: method.to_string(),
-                                        summary,
-                                        options: vec![
-                                            "Allow once".into(),
-                                            "Allow for session".into(),
-                                            "Deny".into(),
-                                        ],
-                                    });
-                                }
-                            }
-                            "turn/completed" => {
-                                if let Some(usage) = params.get("usage") {
-                                    let input = usage.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                                    let output = usage.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                                    let _ = tx.send(AgentEvent::Usage {
-                                        input_tokens: input,
-                                        output_tokens: output,
-                                        cost_usd: (input as f64 * 0.000002) + (output as f64 * 0.000010),
-                                    });
-                                }
-                                break;
-                            }
-                            _ => {}
                         }
+                        "item/commandExecution/requestApproval"
+                        | "item/fileChange/requestApproval" => {
+                            if let Some(rpc_id) = msg.get("id").cloned() {
+                                let req_id = format!("codex-approval-{rpc_id}");
+                                let summary = params
+                                    .get("command")
+                                    .or_else(|| params.get("reason"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(method)
+                                    .to_string();
+                                pending_rpc_ids.insert(req_id.clone(), rpc_id);
+                                let _ = tx.send(AgentEvent::ApprovalRequested {
+                                    request_id: req_id,
+                                    tool_name: method.to_string(),
+                                    summary,
+                                    options: vec![
+                                        "Allow once".into(),
+                                        "Allow for session".into(),
+                                        "Deny".into(),
+                                    ],
+                                });
+                            }
+                        }
+                        "turn/failed" | "error" | "rateLimit/updated" | "account/rateLimits/updated" => {
+                            if let Some((reset_at, message)) = classify_usage_limit(&params)
+                                .or_else(|| classify_usage_limit(&msg))
+                            {
+                                let _ = tx.send(AgentEvent::UsageLimit { reset_at, message });
+                                return Err(CliTurnError::UsageLimit);
+                            }
+                            if method == "turn/failed" || method == "error" {
+                                let err_msg = params
+                                    .get("message")
+                                    .or_else(|| {
+                                        params.get("error").and_then(|e| e.get("message"))
+                                    })
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Codex turn failed")
+                                    .to_string();
+                                return Err(CliTurnError::Failed(err_msg));
+                            }
+                        }
+                        "turn/completed" => {
+                            if let Some(usage) = params.get("usage") {
+                                let input = usage
+                                    .get("inputTokens")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0) as u32;
+                                let output = usage
+                                    .get("outputTokens")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0) as u32;
+                                let _ = tx.send(AgentEvent::Usage {
+                                    input_tokens: input,
+                                    output_tokens: output,
+                                    cost_usd: (input as f64 * 0.000002)
+                                        + (output as f64 * 0.000010),
+                                });
+                            }
+                            break;
+                        }
+                        _ => {}
                     }
                 }
             }
         }
-
-        drop(stdin);
-        let _ = child.wait().await;
-        Ok(collected)
     }
+
+    Ok(collected)
 }
 
-async fn write_jsonrpc_line(stdin: &mut tokio::process::ChildStdin, val: &Value) -> Result<(), String> {
+/// Builds the JSON-RPC `turn/start` params for `codex app-server`, attaching modular
+/// `additionalContext` entries (each strictly `< 3,800` UTF-8 bytes) when non-empty.
+pub fn build_codex_turn_start_params(
+    thread_id: &str,
+    prompt: &str,
+    approval_policy: &str,
+    instruction_sections: &[String],
+) -> Value {
+    let mut params = json!({
+        "threadId": thread_id,
+        "input": [{ "type": "text", "text": prompt }],
+        "approvalPolicy": approval_policy
+    });
+    let additional_context = build_codex_additional_context(instruction_sections);
+    if !additional_context.is_empty()
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert(
+            "additionalContext".to_string(),
+            json!(additional_context),
+        );
+    }
+    params
+}
+
+async fn write_jsonrpc_line<W: AsyncWrite + Unpin>(stdin: &mut W, val: &Value) -> Result<(), String> {
     let mut line = serde_json::to_string(val).map_err(|e| e.to_string())?;
     line.push('\n');
     stdin.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
@@ -797,7 +1439,6 @@ fn build_direct_api_messages(req: &TurnRequest, dispatched_prompt: &str) -> Vec<
         msgs.push(("system".to_string(), prefix.clone()));
     }
     msgs.extend(req.conversation_messages.iter().cloned());
-
     let already_has_latest = msgs
         .last()
         .is_some_and(|(role, text)| role.eq_ignore_ascii_case("user") && text == &req.prompt);
@@ -833,6 +1474,18 @@ pub fn build_claude_args(
     conversation_id: Option<&str>,
     permission_mode: PermissionMode,
 ) -> Vec<String> {
+    build_claude_args_with_options(model_id, conversation_id, permission_mode, None, None)
+}
+
+/// Builds bidirectional `claude` stream-json CLI arguments including optional
+/// `--append-system-prompt` and `--mcp-config` injection.
+pub fn build_claude_args_with_options(
+    model_id: &str,
+    conversation_id: Option<&str>,
+    permission_mode: PermissionMode,
+    system_prompt: Option<&str>,
+    mcp_config_path: Option<&Path>,
+) -> Vec<String> {
     let mut args = vec![
         "--print".to_string(),
         "--input-format".to_string(),
@@ -860,6 +1513,16 @@ pub fn build_claude_args(
             args.push("bypassPermissions".to_string());
         }
     }
+    if let Some(sys) = system_prompt
+        && !sys.trim().is_empty()
+    {
+        args.push("--append-system-prompt".to_string());
+        args.push(sys.to_string());
+    }
+    if let Some(cfg_path) = mcp_config_path {
+        args.push("--mcp-config".to_string());
+        args.push(cfg_path.display().to_string());
+    }
     if let Some(cid) = conversation_id
         && !cid.trim().is_empty()
     {
@@ -869,9 +1532,59 @@ pub fn build_claude_args(
     args
 }
 
+/// Builds Codex `-c` config override flags for injecting the Athena HTTP MCP server.
+pub fn build_codex_mcp_config_args(
+    mcp_server_url: Option<&str>,
+    mcp_bearer_token: Option<&str>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(url) = mcp_server_url
+        && !url.trim().is_empty()
+    {
+        let encoded_url = serde_json::to_string(url.trim())
+            .unwrap_or_else(|_| format!("\"{}\"", url.trim()));
+        args.push("-c".to_string());
+        args.push(format!("mcp_servers.athena.url={encoded_url}"));
+
+        if let Some(token) = mcp_bearer_token
+            && !token.trim().is_empty()
+        {
+            let header_val = format!("Bearer {}", token.trim());
+            let encoded_header = serde_json::to_string(&header_val)
+                .unwrap_or_else(|_| format!("\"{header_val}\""));
+            args.push("-c".to_string());
+            args.push(format!(
+                "mcp_servers.athena.http_headers.Authorization={encoded_header}"
+            ));
+        }
+    }
+    args
+}
+
 /// Builds fallback `codex exec --json` CLI arguments matching `PermissionMode`.
 pub fn build_codex_exec_args(prompt: &str, permission_mode: PermissionMode) -> Vec<String> {
-    let mut args = vec!["exec".to_string(), "--json".to_string()];
+    build_codex_exec_args_with_options(prompt, permission_mode, None, None, None)
+}
+
+/// Builds fallback `codex exec --json` CLI arguments with optional MCP server config
+/// (`-c mcp_servers.athena.url=...`) and developer/system instructions.
+pub fn build_codex_exec_args_with_options(
+    prompt: &str,
+    permission_mode: PermissionMode,
+    mcp_server_url: Option<&str>,
+    mcp_bearer_token: Option<&str>,
+    system_instructions: Option<&str>,
+) -> Vec<String> {
+    let mut args = build_codex_mcp_config_args(mcp_server_url, mcp_bearer_token);
+    if let Some(sys) = system_instructions
+        && !sys.trim().is_empty()
+        && let Ok(encoded) = serde_json::to_string(sys.trim())
+    {
+        args.push("-c".to_string());
+        args.push(format!("developer_instructions={encoded}"));
+    }
+    args.push("exec".to_string());
+    args.push("--json".to_string());
     match permission_mode {
         PermissionMode::Supervised => {
             args.push("--ask-for-approval".to_string());
@@ -1037,6 +1750,97 @@ mod tests {
         assert!(codex_sup
             .windows(2)
             .any(|w| w == ["--ask-for-approval", "on-request"]));
+    }
+
+    #[test]
+    fn claude_mcp_temp_config_raii_guard_and_cli_options() {
+        let guard = write_claude_mcp_config("http://127.0.0.1:4120/mcp", Some("secret-tok-1"))
+            .expect("write temp mcp config");
+        let path = guard.path().to_path_buf();
+        assert!(path.exists());
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["mcpServers"]["athena"]["type"], "http");
+        assert_eq!(
+            parsed["mcpServers"]["athena"]["url"],
+            "http://127.0.0.1:4120/mcp"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["athena"]["headers"]["Authorization"],
+            "Bearer secret-tok-1"
+        );
+
+        let args = build_claude_args_with_options(
+            "claude-sonnet-4-5",
+            None,
+            PermissionMode::Auto,
+            Some("Use Athena MCP tools"),
+            Some(&path),
+        );
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--append-system-prompt", "Use Athena MCP tools"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--mcp-config" && w[1] == path.display().to_string()));
+
+        drop(guard);
+        assert!(!path.exists(), "temp MCP config file must be cleaned up on drop");
+    }
+
+    #[test]
+    fn provider_instance_config_isolates_home_binary_and_ambient_keys() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("CUSTOM_FLAG".into(), "1".into());
+        let claude_inst = ProviderInstanceConfig {
+            instance_id: "work-claude".into(),
+            provider: ProviderKind::ClaudeCode,
+            display_name: "Claude (Work)".into(),
+            binary_path: Some("/opt/claude-work/bin/claude".into()),
+            home_dir: Some(PathBuf::from("/tmp/claude-work-home")),
+            env_overrides: overrides,
+            strip_ambient_keys: true,
+        };
+        assert_eq!(
+            claude_inst.resolve_binary("claude"),
+            "/opt/claude-work/bin/claude"
+        );
+        assert_eq!(claude_inst.home_env_var(), "CLAUDE_CONFIG_DIR");
+        assert_eq!(
+            claude_inst.stripped_env_keys(),
+            &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]
+        );
+        let envs = claude_inst.effective_env_overrides();
+        assert_eq!(
+            envs.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/tmp/claude-work-home")
+        );
+        assert_eq!(envs.get("CUSTOM_FLAG").map(String::as_str), Some("1"));
+
+        let codex_inst = ProviderInstanceConfig {
+            instance_id: "personal-codex".into(),
+            provider: ProviderKind::Codex,
+            display_name: "Codex (Personal)".into(),
+            binary_path: None,
+            home_dir: Some(PathBuf::from("/tmp/codex-personal")),
+            env_overrides: BTreeMap::new(),
+            strip_ambient_keys: false,
+        };
+        assert_eq!(codex_inst.resolve_binary("codex"), "codex");
+        assert_eq!(codex_inst.home_env_var(), "CODEX_HOME");
+        assert!(codex_inst.stripped_env_keys().is_empty());
+
+        let agy_inst = ProviderInstanceConfig {
+            instance_id: "agy-2".into(),
+            provider: ProviderKind::Agy,
+            display_name: "Agy Alt".into(),
+            binary_path: None,
+            home_dir: Some(PathBuf::from("/tmp/agy-alt")),
+            env_overrides: BTreeMap::new(),
+            strip_ambient_keys: true,
+        };
+        assert_eq!(agy_inst.home_env_var(), "HOME");
     }
 
     #[tokio::test]

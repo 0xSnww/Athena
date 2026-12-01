@@ -1,7 +1,9 @@
 use crate::DetectedCli;
 use athena_core::{ModelRef, ProviderKind};
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// Bundled model catalog and minimum supported local CLI versions.
 pub const BUNDLED_MANIFEST_JSON: &str = r#"{
@@ -81,6 +83,56 @@ impl ModelManifest {
         serde_json::from_str(raw)
     }
 
+    /// Merges a remote manifest with the compile-time bundled manifest, preferring whichever
+    /// carries the newer `updated_at` timestamp (ignoring empty remote model catalogs).
+    pub fn merge_remote(bundled: Self, remote: Self) -> Self {
+        if remote.models.is_empty() {
+            return bundled;
+        }
+        if is_newer_timestamp(&remote.updated_at, &bundled.updated_at) {
+            let mut min_cli_versions = bundled.min_cli_versions;
+            for (k, v) in remote.min_cli_versions {
+                min_cli_versions.insert(k, v);
+            }
+            Self {
+                updated_at: remote.updated_at,
+                models: remote.models,
+                min_cli_versions,
+            }
+        } else {
+            bundled
+        }
+    }
+
+    /// Fetches a remote model manifest with a 3-second timeout and merges it with
+    /// `ModelManifest::bundled()`, falling back cleanly to the bundled catalog on any error.
+    pub async fn fetch_or_bundled(url: &str) -> Self {
+        let bundled = Self::bundled();
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return bundled;
+        }
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+        else {
+            return bundled;
+        };
+        let Ok(resp) = client.get(trimmed).send().await else {
+            return bundled;
+        };
+        if !resp.status().is_success() {
+            return bundled;
+        }
+        let Ok(body) = resp.text().await else {
+            return bundled;
+        };
+        match Self::from_json(&body) {
+            Ok(remote) => Self::merge_remote(bundled, remote),
+            Err(_) => bundled,
+        }
+    }
+
     pub fn models_for_provider(&self, provider: ProviderKind) -> Vec<ModelRef> {
         self.models
             .iter()
@@ -117,6 +169,17 @@ impl ModelManifest {
         } else {
             None
         }
+    }
+}
+
+/// Compares two manifest `updated_at` strings (RFC3339 preferred, lexicographical fallback).
+fn is_newer_timestamp(candidate: &str, baseline: &str) -> bool {
+    match (
+        DateTime::parse_from_rfc3339(candidate.trim()),
+        DateTime::parse_from_rfc3339(baseline.trim()),
+    ) {
+        (Ok(cand), Ok(base)) => cand > base,
+        _ => candidate.trim() > baseline.trim(),
     }
 }
 
@@ -181,5 +244,101 @@ mod tests {
             version: None,
         };
         assert!(manifest.check_cli_compatibility(&missing).is_none());
+    }
+
+    #[test]
+    fn merge_remote_prefers_newer_timestamp_and_falls_back_on_stale_or_empty() {
+        let bundled = ModelManifest::bundled();
+
+        let mut newer_mins = BTreeMap::new();
+        newer_mins.insert("claude".to_string(), "1.5.0".to_string());
+        let newer = ModelManifest {
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            models: vec![ModelRef::new(
+                ProviderKind::ClaudeCode,
+                "claude-opus-4-6",
+                "Claude Opus 4.6",
+                500_000,
+            )],
+            min_cli_versions: newer_mins,
+        };
+        let merged = ModelManifest::merge_remote(bundled.clone(), newer);
+        assert_eq!(merged.updated_at, "2026-12-01T00:00:00Z");
+        assert_eq!(merged.models.len(), 1);
+        assert_eq!(merged.models[0].model_id, "claude-opus-4-6");
+        assert_eq!(
+            merged.min_cli_versions.get("claude").map(String::as_str),
+            Some("1.5.0")
+        );
+        // Bundled fallback min versions remain preserved when omitted by remote.
+        assert_eq!(
+            merged.min_cli_versions.get("agy").map(String::as_str),
+            Some("0.2.0")
+        );
+
+        let older = ModelManifest {
+            updated_at: "2025-01-01T00:00:00Z".into(),
+            models: vec![ModelRef::new(
+                ProviderKind::Codex,
+                "old-model",
+                "Old",
+                32_000,
+            )],
+            min_cli_versions: BTreeMap::new(),
+        };
+        let kept = ModelManifest::merge_remote(bundled.clone(), older);
+        assert_eq!(kept, bundled);
+
+        let empty_newer = ModelManifest {
+            updated_at: "2027-01-01T00:00:00Z".into(),
+            models: Vec::new(),
+            min_cli_versions: BTreeMap::new(),
+        };
+        let kept_empty = ModelManifest::merge_remote(bundled.clone(), empty_newer);
+        assert_eq!(kept_empty, bundled);
+    }
+
+    #[tokio::test]
+    async fn fetch_or_bundled_serves_remote_and_falls_back_cleanly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Unreachable / invalid URL falls back cleanly to bundled.
+        let fallback = ModelManifest::fetch_or_bundled("http://127.0.0.1:1/manifest.json").await;
+        assert_eq!(fallback, ModelManifest::bundled());
+
+        // 2. Local HTTP server returning a newer manifest merges cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let remote_body = serde_json::to_string(&ModelManifest {
+            updated_at: "2026-12-15T12:00:00Z".into(),
+            models: vec![ModelRef::new(
+                ProviderKind::Agy,
+                "gemini-4-ultra",
+                "Gemini 4 Ultra",
+                2_000_000,
+            )],
+            min_cli_versions: BTreeMap::new(),
+        })
+        .unwrap();
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    remote_body.len(),
+                    remote_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let fetched =
+            ModelManifest::fetch_or_bundled(&format!("http://{addr}/manifest.json")).await;
+        server.await.unwrap();
+        assert_eq!(fetched.updated_at, "2026-12-15T12:00:00Z");
+        assert_eq!(fetched.models[0].model_id, "gemini-4-ultra");
     }
 }

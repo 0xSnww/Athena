@@ -3,23 +3,26 @@ use athena_agents::CliDetector;
 use athena_automation::{AutomationAction, TriggerKind};
 use athena_browser::DeviceEmulatorManager;
 use athena_core::{
-    ChatItemKind, ModelRef, PermissionMode, Project, Thread, default_username,
+    ChatItem, ChatItemKind, ModelRef, PermissionMode, Project, Thread, default_username,
 };
-use athena_daemon::{AthenaDaemon, DaemonConfig, DaemonEvent};
+use athena_daemon::{
+    AthenaDaemon, DaemonClient, DaemonConfig, DaemonEvent, DaemonRequest,
+};
 use athena_env::{
     Environment, EnvironmentHealth, EnvironmentKind, LoadBalancePolicy, LoadBalancer,
     TaskRequirements, discover_tailscale_nodes, load_user_ssh_hosts, ssh_entry_to_environment,
     tailscale_node_to_environment,
 };
 use athena_git::GitWorktreeManager;
-use athena_mcp::{McpAuthConfig, McpServer};
-use athena_store::AthenaStore;
+use athena_mcp::{LocalDelegationRuntime, McpAuthConfig, McpServer};
+use athena_store::{AthenaStore, StoredCheckpoint};
 use athena_tui::AthenaTuiApp;
 use clap::{Parser, Subcommand};
-use serde_json::json;
-use std::io::Write;
+use serde_json::{Value, json};
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
@@ -39,9 +42,23 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Launch interactive terminal-only TUI mode
-    Tui,
+    Tui {
+        /// Optional running AthenaDaemon URL (e.g. http://127.0.0.1:7337)
+        #[arg(long)]
+        daemon: Option<String>,
+        /// Optional bearer token for authenticating with the daemon
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// Show projects, thread counts, installed agent CLIs, and usage meters
-    Status,
+    Status {
+        /// Optional running AthenaDaemon URL to query remotely instead of local SQLite
+        #[arg(long)]
+        daemon: Option<String>,
+        /// Optional bearer token for authenticating with the daemon
+        #[arg(long)]
+        token: Option<String>,
+    },
     /// List git worktrees for the current or specified repository
     Worktrees {
         #[arg(default_value = ".")]
@@ -63,7 +80,7 @@ enum Commands {
         /// Socket address to bind the HTTP/WS/MCP server on
         #[arg(long, default_value = "127.0.0.1:7337")]
         bind: SocketAddr,
-        /// Optional bearer token protecting /api/snapshot, /api/rpc, /mcp, and /ws
+        /// Optional bearer token protecting /api/snapshot, /api/rpc, /api/preview/proxy, /mcp, and /ws
         #[arg(long)]
         token: Option<String>,
         /// Repository root path for worktrees, checkpoints, and MCP tools
@@ -76,8 +93,27 @@ enum Commands {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
+    /// Invoke a single Athena MCP tool directly from the shell (ACP CLI fallback)
+    McpCall {
+        /// Athena MCP tool name (e.g. athena_orchestrator_capabilities, athena_delegate_task)
+        tool: String,
+        /// JSON arguments object, or '-' to read JSON from stdin (defaults to '{}')
+        args_json: Option<String>,
+        /// Repository root path for worktrees and MCP tools
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Dispatch delegated subagents to live CLI harnesses instead of deterministic fallback
+        #[arg(long)]
+        live: bool,
+    },
     /// Manage and interact with Athena conversation threads
     Thread {
+        /// Optional running AthenaDaemon URL to query/control remotely instead of local SQLite
+        #[arg(long, global = true)]
+        daemon: Option<String>,
+        /// Optional bearer token for authenticating with the daemon
+        #[arg(long, global = true)]
+        token: Option<String>,
         #[command(subcommand)]
         action: ThreadAction,
     },
@@ -323,6 +359,17 @@ async fn run_thread_send(
             }) if tid == thread_id => {
                 break full_text;
             }
+            Ok(DaemonEvent::UsageLimit {
+                thread_id: tid,
+                reset_at,
+                message,
+            }) if tid == thread_id => {
+                let reset_note = reset_at
+                    .as_deref()
+                    .map(|ts| format!(" (resets at {ts})"))
+                    .unwrap_or_default();
+                return Err(anyhow!("Usage limit reached{reset_note}: {message}"));
+            }
             Ok(DaemonEvent::TurnError {
                 thread_id: tid,
                 error,
@@ -353,17 +400,416 @@ async fn run_thread_send(
     Ok(())
 }
 
+fn parse_mcp_call_arguments(args_json: Option<&str>) -> Result<Value> {
+    let raw = match args_json {
+        Some("-") => {
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .context("reading MCP arguments JSON from stdin")?;
+            buf
+        }
+        Some(s) => s.to_string(),
+        None => "{}".to_string(),
+    };
+    let trimmed = raw.trim();
+    let effective = if trimmed.is_empty() { "{}" } else { trimmed };
+    let parsed: Value = serde_json::from_str(effective)
+        .with_context(|| format!("parsing MCP arguments JSON: {effective}"))?;
+    if !parsed.is_object() {
+        bail!("MCP tool arguments must be a JSON object (e.g. '{{\"key\":\"value\"}}')");
+    }
+    Ok(parsed)
+}
+
+async fn run_mcp_call(
+    store: AthenaStore,
+    repo_root: PathBuf,
+    tool: &str,
+    args_json: Option<&str>,
+    use_live_cli: bool,
+) -> Result<Value> {
+    let arguments = parse_mcp_call_arguments(args_json)?;
+    let delegation = LocalDelegationRuntime::new(
+        store.clone(),
+        repo_root.clone(),
+        None,
+        None,
+        use_live_cli,
+    );
+    let server = McpServer::new(store, repo_root, McpAuthConfig::default())
+        .with_delegation(Arc::new(delegation));
+
+    let resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": tool,
+                "arguments": arguments,
+            }
+        }))
+        .await;
+
+    if let Some(err) = resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("MCP JSON-RPC error");
+        bail!("{msg}");
+    }
+
+    let result = resp
+        .get("result")
+        .ok_or_else(|| anyhow!("Malformed MCP response: missing 'result'"))?;
+    let is_error = result
+        .get("isError")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let text = result
+        .get("content")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("");
+
+    if is_error {
+        bail!("{text}");
+    }
+
+    let parsed = serde_json::from_str::<Value>(text)
+        .unwrap_or_else(|_| Value::String(text.to_string()));
+    Ok(parsed)
+}
+
+async fn run_remote_status(daemon_url: &str, token: Option<String>) -> Result<()> {
+    let client = DaemonClient::new(daemon_url, token);
+    let health = client.health().await?;
+    let snap = client.snapshot().await?;
+
+    println!("=== Athena ADE Status (Daemon: {}) ===", client.base_url);
+    println!(
+        "Health: {} | Host: {} | Version: {} | MCP={} Checkpoints={} ACP={}",
+        health.status,
+        health.capabilities.host_name,
+        health.capabilities.version,
+        health.capabilities.mcp_enabled,
+        health.capabilities.checkpoints_enabled,
+        health.capabilities.acp_enabled,
+    );
+    println!("Recovery: {}", snap.recovery_report_summary);
+    println!(
+        "Projects: {} | Threads: {} | Environments: {} | Automations: {}",
+        snap.projects.len(),
+        snap.threads.len(),
+        snap.environments.len(),
+        snap.automations.len(),
+    );
+    for t in &snap.threads {
+        println!(
+            "  • [{}] {} · {} ({}%) · branch={}",
+            t.status.label(),
+            t.title,
+            t.active_model.display_name,
+            t.context.percentage(),
+            t.worktree_branch.as_deref().unwrap_or("main")
+        );
+    }
+    Ok(())
+}
+
+async fn run_remote_thread_action(
+    daemon_url: &str,
+    token: Option<String>,
+    action: ThreadAction,
+) -> Result<()> {
+    let client = DaemonClient::new(daemon_url, token);
+    match action {
+        ThreadAction::List { json: json_out } => {
+            let val = client
+                .rpc(&DaemonRequest::ListThreads { project_id: None })
+                .await?;
+            let threads: Vec<Thread> = serde_json::from_value(val)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&threads)?);
+            } else {
+                println!("=== Remote Threads ({}) ===", threads.len());
+                for t in &threads {
+                    println!(
+                        "  • {}  [{}] {} · {} · perm={} · branch={}",
+                        t.id,
+                        t.status.label(),
+                        t.title,
+                        t.active_model.display_name,
+                        t.permission_mode.short_label(),
+                        t.worktree_branch.as_deref().unwrap_or("main")
+                    );
+                }
+            }
+        }
+        ThreadAction::Start {
+            title,
+            worktree,
+            base,
+            model: _,
+            permission,
+            json: json_out,
+        } => {
+            let snap = client.snapshot().await?;
+            let project_id = snap
+                .projects
+                .first()
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| "proj-default".to_string());
+            let perm_mode = permission.as_deref().map(PermissionMode::from_label);
+            let val = client
+                .rpc(&DaemonRequest::CreateThread {
+                    project_id,
+                    title,
+                    create_worktree: worktree,
+                    base_branch: base,
+                    permission_mode: perm_mode,
+                })
+                .await?;
+            let thread: Thread = serde_json::from_value(val)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&thread)?);
+            } else {
+                println!("Created remote thread {}", thread.id);
+                println!("  Title      : {}", thread.title);
+                println!("  Model      : {}", thread.active_model.display_name);
+                println!("  Permission : {}", thread.permission_mode.label());
+                if let Some(ref br) = thread.worktree_branch {
+                    println!(
+                        "  Worktree   : {} ({})",
+                        br,
+                        thread.worktree_path.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+        }
+        ThreadAction::Send {
+            thread_id,
+            prompt,
+            live,
+            wait,
+            json: json_out,
+        } => {
+            if !wait {
+                let res = client
+                    .rpc(&DaemonRequest::SendTurn {
+                        thread_id: thread_id.clone(),
+                        prompt,
+                        permission_mode: None,
+                        use_live_cli: live,
+                    })
+                    .await?;
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Started turn on remote thread {thread_id} (use --wait to stream the reply)."
+                    );
+                }
+                return Ok(());
+            }
+
+            let mut rx = client.subscribe_events().await?;
+            client
+                .rpc(&DaemonRequest::SendTurn {
+                    thread_id: thread_id.clone(),
+                    prompt,
+                    permission_mode: None,
+                    use_live_cli: live,
+                })
+                .await?;
+
+            let mut last_checkpoint: Option<String> = None;
+            let final_text = loop {
+                match rx.recv().await {
+                    Some(DaemonEvent::TextDelta {
+                        thread_id: tid,
+                        delta,
+                    }) if tid == thread_id => {
+                        if !json_out {
+                            print!("{delta}");
+                            let _ = std::io::stdout().flush();
+                        }
+                    }
+                    Some(DaemonEvent::CheckpointCaptured {
+                        thread_id: tid,
+                        git_ref,
+                        ..
+                    }) if tid == thread_id => {
+                        last_checkpoint = Some(git_ref);
+                    }
+                    Some(DaemonEvent::TurnCompleted {
+                        thread_id: tid,
+                        full_text,
+                    }) if tid == thread_id => {
+                        break full_text;
+                    }
+                    Some(DaemonEvent::UsageLimit {
+                        thread_id: tid,
+                        reset_at,
+                        message,
+                    }) if tid == thread_id => {
+                        let reset_note = reset_at
+                            .as_deref()
+                            .map(|ts| format!(" (resets at {ts})"))
+                            .unwrap_or_default();
+                        return Err(anyhow!("Usage limit reached{reset_note}: {message}"));
+                    }
+                    Some(DaemonEvent::TurnError {
+                        thread_id: tid,
+                        error,
+                    }) if tid == thread_id => {
+                        return Err(anyhow!("Turn failed: {error}"));
+                    }
+                    Some(_) => {}
+                    None => bail!("Remote daemon WebSocket stream closed before turn completed"),
+                }
+            };
+
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "thread_id": thread_id,
+                        "status": "completed",
+                        "text": final_text,
+                        "checkpoint_ref": last_checkpoint,
+                    }))?
+                );
+            } else {
+                println!();
+            }
+        }
+        ThreadAction::Show {
+            thread_id,
+            json: json_out,
+        } => {
+            let threads_val = client
+                .rpc(&DaemonRequest::ListThreads { project_id: None })
+                .await?;
+            let threads: Vec<Thread> = serde_json::from_value(threads_val)?;
+            let thread = threads
+                .into_iter()
+                .find(|t| t.id == thread_id)
+                .ok_or_else(|| anyhow!("Remote thread not found: {thread_id}"))?;
+            let items: Vec<ChatItem> = serde_json::from_value(
+                client
+                    .rpc(&DaemonRequest::GetThreadItems {
+                        thread_id: thread_id.clone(),
+                    })
+                    .await?,
+            )?;
+            let checkpoints: Vec<StoredCheckpoint> = serde_json::from_value(
+                client
+                    .rpc(&DaemonRequest::ListCheckpoints {
+                        thread_id: thread_id.clone(),
+                    })
+                    .await?,
+            )?;
+
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "thread": thread,
+                        "items": items,
+                        "checkpoints": checkpoints,
+                    }))?
+                );
+            } else {
+                println!("=== Remote Thread {} ===", thread.id);
+                println!("  Title      : {}", thread.title);
+                println!("  Status     : {}", thread.status.label());
+                println!("  Model      : {}", thread.active_model.display_name);
+                println!("  Permission : {}", thread.permission_mode.label());
+                println!(
+                    "  Branch     : {}",
+                    thread.worktree_branch.as_deref().unwrap_or("main")
+                );
+                println!("\nTimeline ({} items):", items.len());
+                for item in &items {
+                    let summary = format_chat_item_summary(&item.kind);
+                    println!("  #{:<3} {summary}", item.seq);
+                }
+                if !checkpoints.is_empty() {
+                    println!("\nCheckpoints ({}):", checkpoints.len());
+                    for cp in &checkpoints {
+                        println!(
+                            "  • turn #{}  {}  ({} files, rolled_back={})",
+                            cp.turn_seq,
+                            cp.git_ref,
+                            cp.files_changed.len(),
+                            cp.rolled_back
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    let command = cli.command.unwrap_or(Commands::Status {
+        daemon: None,
+        token: None,
+    });
+
+    // Handle remote-daemon commands directly without opening/seeding a local SQLite DB.
+    match &command {
+        Commands::Tui {
+            daemon: Some(url),
+            token,
+        } => {
+            let store = match cli.db {
+                Some(path) => AthenaStore::open(path)?,
+                None => AthenaStore::open_in_memory()?,
+            };
+            let client = DaemonClient::new(url.clone(), token.clone());
+            let mut app = AthenaTuiApp::with_remote_daemon(store, client);
+            app.run()?;
+            return Ok(());
+        }
+        Commands::Status {
+            daemon: Some(url),
+            token,
+        } => {
+            return run_remote_status(url, token.clone()).await;
+        }
+        Commands::Thread {
+            daemon: Some(_), ..
+        } => {
+            if let Commands::Thread {
+                daemon: Some(url),
+                token,
+                action,
+            } = command
+            {
+                return run_remote_thread_action(&url, token, action).await;
+            }
+            unreachable!()
+        }
+        _ => {}
+    }
+
     let store = open_seeded_store(cli.db)?;
 
-    match cli.command.unwrap_or(Commands::Status) {
-        Commands::Tui => {
+    match command {
+        Commands::Tui { .. } => {
             let mut app = AthenaTuiApp::new(store);
             app.run()?;
         }
-        Commands::Status => {
+        Commands::Status { .. } => {
             let projects = store.list_projects()?;
             let threads = store.list_threads(None)?;
             let meters = store.list_usage_meters()?;
@@ -540,6 +986,8 @@ async fn main() -> Result<()> {
                 bearer_token: token,
                 max_permission_mode: PermissionMode::FullAccess,
                 enable_scheduler: true,
+                preview_bridge: None,
+                use_live_cli: false,
             };
             let daemon = AthenaDaemon::new(store, config)?;
             let recovery = daemon.recovery_report_summary.clone();
@@ -548,7 +996,8 @@ async fn main() -> Result<()> {
             println!("=== Athena ADE Headless Daemon ===");
             println!("  Listening : {}", handle.base_url());
             println!("  WebSocket : {}", handle.ws_url());
-            println!("  MCP JSON  : {}/mcp", handle.base_url());
+            println!("  MCP JSON  : {}", handle.mcp_url());
+            println!("  Preview   : {}/api/preview/proxy", handle.base_url());
             println!("  Repo Root : {}", repo_root.display());
             println!(
                 "  Auth      : {}",
@@ -566,10 +1015,29 @@ async fn main() -> Result<()> {
         }
         Commands::Mcp { repo } => {
             let repo_root = resolve_repo_path(repo);
-            let server = McpServer::new(store, repo_root, McpAuthConfig::default());
+            let delegation = LocalDelegationRuntime::new(
+                store.clone(),
+                repo_root.clone(),
+                None,
+                None,
+                false,
+            );
+            let server = McpServer::new(store, repo_root, McpAuthConfig::default())
+                .with_delegation(Arc::new(delegation));
             server.serve_stdio().await?;
         }
-        Commands::Thread { action } => match action {
+        Commands::McpCall {
+            tool,
+            args_json,
+            repo,
+            live,
+        } => {
+            let repo_root = resolve_repo_path(repo);
+            let output =
+                run_mcp_call(store, repo_root, &tool, args_json.as_deref(), live).await?;
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+        Commands::Thread { action, .. } => match action {
             ThreadAction::List { json: json_out } => {
                 let threads = store.list_threads(None)?;
                 if json_out {
@@ -835,7 +1303,8 @@ mod tests {
                     worktree: true,
                     json: true,
                     ..
-                }
+                },
+                ..
             })
         ));
 
@@ -858,7 +1327,8 @@ mod tests {
                     wait: true,
                     json: true,
                     ..
-                }
+                },
+                ..
             })
         ));
 
@@ -867,6 +1337,210 @@ mod tests {
             cps.command,
             Some(Commands::Checkpoints { json: true, .. })
         ));
+
+        let mcp_call_default =
+            Cli::try_parse_from(["athena", "mcp-call", "athena_orchestrator_capabilities"])
+                .unwrap();
+        match mcp_call_default.command.unwrap() {
+            Commands::McpCall {
+                tool,
+                args_json,
+                repo,
+                live,
+            } => {
+                assert_eq!(tool, "athena_orchestrator_capabilities");
+                assert_eq!(args_json, None);
+                assert_eq!(repo, None);
+                assert!(!live);
+            }
+            _ => panic!("expected McpCall"),
+        }
+
+        let mcp_call_args = Cli::try_parse_from([
+            "athena",
+            "mcp-call",
+            "athena_thread_list",
+            r#"{"status_filter":"active"}"#,
+            "--repo",
+            "/tmp/repo",
+            "--live",
+        ])
+        .unwrap();
+        match mcp_call_args.command.unwrap() {
+            Commands::McpCall {
+                tool,
+                args_json,
+                repo,
+                live,
+            } => {
+                assert_eq!(tool, "athena_thread_list");
+                assert_eq!(
+                    args_json.as_deref(),
+                    Some(r#"{"status_filter":"active"}"#)
+                );
+                assert_eq!(repo, Some(PathBuf::from("/tmp/repo")));
+                assert!(live);
+            }
+            _ => panic!("expected McpCall"),
+        }
+
+        let mcp_call_stdin =
+            Cli::try_parse_from(["athena", "mcp-call", "athena_thread_list", "-"]).unwrap();
+        assert!(matches!(
+            mcp_call_stdin.command,
+            Some(Commands::McpCall {
+                args_json: Some(ref s),
+                ..
+            }) if s == "-"
+        ));
+
+        let tui_remote = Cli::try_parse_from([
+            "athena",
+            "tui",
+            "--daemon",
+            "http://127.0.0.1:7337",
+            "--token",
+            "tok-1",
+        ])
+        .unwrap();
+        match tui_remote.command.unwrap() {
+            Commands::Tui { daemon, token } => {
+                assert_eq!(daemon.as_deref(), Some("http://127.0.0.1:7337"));
+                assert_eq!(token.as_deref(), Some("tok-1"));
+            }
+            _ => panic!("expected Tui"),
+        }
+
+        let status_remote = Cli::try_parse_from([
+            "athena",
+            "status",
+            "--daemon",
+            "http://100.64.0.1:7337",
+            "--token",
+            "tok-2",
+        ])
+        .unwrap();
+        match status_remote.command.unwrap() {
+            Commands::Status { daemon, token } => {
+                assert_eq!(daemon.as_deref(), Some("http://100.64.0.1:7337"));
+                assert_eq!(token.as_deref(), Some("tok-2"));
+            }
+            _ => panic!("expected Status"),
+        }
+
+        let thread_remote = Cli::try_parse_from([
+            "athena",
+            "thread",
+            "list",
+            "--daemon",
+            "http://127.0.0.1:7337",
+            "--token",
+            "tok-3",
+            "--json",
+        ])
+        .unwrap();
+        match thread_remote.command.unwrap() {
+            Commands::Thread {
+                daemon,
+                token,
+                action: ThreadAction::List { json },
+            } => {
+                assert_eq!(daemon.as_deref(), Some("http://127.0.0.1:7337"));
+                assert_eq!(token.as_deref(), Some("tok-3"));
+                assert!(json);
+            }
+            _ => panic!("expected Thread List"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_call_executes_capabilities_and_live_delegation() {
+        let store = AthenaStore::open_in_memory().unwrap();
+        let temp_dir = std::env::temp_dir();
+
+        // 1. Default omitted args -> `{}` works for `athena_orchestrator_capabilities`.
+        let caps = run_mcp_call(
+            store.clone(),
+            temp_dir.clone(),
+            "athena_orchestrator_capabilities",
+            None,
+            false,
+        )
+        .await
+        .expect("athena_orchestrator_capabilities");
+        assert!(caps.get("providers").is_some() || caps.get("models").is_some());
+
+        // 2. Live sync delegation executes through LocalDelegationRuntime.
+        let thread = start_thread_in_store(
+            &store,
+            &temp_dir,
+            "MCP Call Parent".into(),
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let del_args = json!({
+            "thread_id": thread.id,
+            "role": "CLI Subagent",
+            "prompt": "Run via athena mcp-call",
+            "mode": "sync"
+        })
+        .to_string();
+        let del_out = run_mcp_call(
+            store.clone(),
+            temp_dir.clone(),
+            "athena_delegate_task",
+            Some(&del_args),
+            false,
+        )
+        .await
+        .expect("athena_delegate_task");
+        assert_eq!(del_out["executed"], true);
+        assert_eq!(del_out["status"], "Completed");
+        assert!(
+            del_out["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Run via athena mcp-call")
+        );
+
+        // 3. Rejects invalid JSON, non-object JSON, and unknown tools cleanly.
+        assert!(
+            run_mcp_call(
+                store.clone(),
+                temp_dir.clone(),
+                "athena_thread_list",
+                Some("{not-json"),
+                false,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            run_mcp_call(
+                store.clone(),
+                temp_dir.clone(),
+                "athena_thread_list",
+                Some("[1, 2, 3]"),
+                false,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            run_mcp_call(
+                store,
+                temp_dir,
+                "athena_does_not_exist",
+                Some("{}"),
+                false,
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]

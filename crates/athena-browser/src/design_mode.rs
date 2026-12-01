@@ -115,10 +115,18 @@ pub const DESIGN_MODE_BRIDGE_JS: &str = r#"
 })();
 "#;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BrowserIpcEvent {
     ElementSelected(ElementSnapshot),
-    ConsoleLog { level: String, text: String },
+    ConsoleLog {
+        level: String,
+        text: String,
+    },
+    PreviewResult {
+        request_id: String,
+        ok: bool,
+        payload: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,6 +146,13 @@ enum RawIpcPayload {
     },
     #[serde(rename = "athena_console")]
     Console { level: String, text: String },
+    #[serde(rename = "athena_preview_result")]
+    PreviewResult {
+        request_id: String,
+        ok: bool,
+        #[serde(default)]
+        payload: serde_json::Value,
+    },
 }
 
 pub fn parse_browser_ipc_message(json: &str) -> Result<Option<BrowserIpcEvent>> {
@@ -165,6 +180,15 @@ pub fn parse_browser_ipc_message(json: &str) -> Result<Option<BrowserIpcEvent>> 
         RawIpcPayload::Console { level, text } => {
             Ok(Some(BrowserIpcEvent::ConsoleLog { level, text }))
         }
+        RawIpcPayload::PreviewResult {
+            request_id,
+            ok,
+            payload,
+        } => Ok(Some(BrowserIpcEvent::PreviewResult {
+            request_id,
+            ok,
+            payload,
+        })),
     }
 }
 
@@ -207,6 +231,42 @@ mod tests {
             BrowserIpcEvent::ConsoleLog {
                 level: "warn".into(),
                 text: "Hydration mismatch".into()
+            }
+        );
+
+        let preview_ok_msg = r#"{
+            "type": "athena_preview_result",
+            "request_id": "req-42",
+            "ok": true,
+            "payload": {"title": "Athena", "elements": [{"tag": "button", "text": "Deploy"}]}
+        }"#;
+        let preview_ev = parse_browser_ipc_message(preview_ok_msg).unwrap().unwrap();
+        assert_eq!(
+            preview_ev,
+            BrowserIpcEvent::PreviewResult {
+                request_id: "req-42".into(),
+                ok: true,
+                payload: serde_json::json!({
+                    "title": "Athena",
+                    "elements": [{"tag": "button", "text": "Deploy"}]
+                }),
+            }
+        );
+        assert!(parse_ipc_element_message(preview_ok_msg).unwrap().is_none());
+
+        let preview_err_msg = r#"{
+            "type": "athena_preview_result",
+            "request_id": "req-43",
+            "ok": false,
+            "payload": {"error": "Element not found"}
+        }"#;
+        let preview_err = parse_browser_ipc_message(preview_err_msg).unwrap().unwrap();
+        assert_eq!(
+            preview_err,
+            BrowserIpcEvent::PreviewResult {
+                request_id: "req-43".into(),
+                ok: false,
+                payload: serde_json::json!({"error": "Element not found"}),
             }
         );
     }

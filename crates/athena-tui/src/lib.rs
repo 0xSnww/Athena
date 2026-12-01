@@ -1,9 +1,10 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use athena_agents::ModelSwitcher;
 use athena_core::{
     ApprovalDecision, AsciiPreset, ChatItemKind, FollowUpMode, ModelRef, PermissionMode, Thread,
     render_ascii_field,
 };
+use athena_daemon::{DaemonClient, DaemonRequest, DaemonSnapshot};
 use athena_store::AthenaStore;
 use athena_swarm::{BuddyMood, derive_buddy_mood};
 use chrono::{Duration, Utc};
@@ -19,13 +20,72 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, Paragraph, Tabs, Wrap};
 use std::collections::HashSet;
+use std::future::Future;
 use std::io;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration as StdDuration;
 
 const AMBER: Color = Color::Rgb(245, 158, 11);
 const POLL_INTERVAL_MS: u64 = 160;
 const ACTIVE_IDLE_POLLS_PER_TICK: u8 = 4;
 const QUIET_IDLE_POLLS_PER_TICK: u8 = 16;
+
+type RemoteJob = Box<dyn FnOnce(&tokio::runtime::Runtime) + Send + 'static>;
+
+struct RemoteDaemonState {
+    client: DaemonClient,
+    job_tx: mpsc::Sender<RemoteJob>,
+}
+
+impl RemoteDaemonState {
+    fn new(client: DaemonClient) -> Result<Self> {
+        let (job_tx, job_rx) = mpsc::channel::<RemoteJob>();
+        thread::Builder::new()
+            .name("athena-tui-remote".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                while let Ok(job) = job_rx.recv() {
+                    job(&rt);
+                }
+            })?;
+        Ok(Self { client, job_tx })
+    }
+
+    fn block_on<F, T>(&self, fut: F) -> Result<T>
+    where
+        F: Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let job: RemoteJob = Box::new(move |rt| {
+            let _ = tx.send(rt.block_on(fut));
+        });
+        self.job_tx
+            .send(job)
+            .map_err(|_| anyhow!("remote daemon runtime worker stopped"))?;
+        rx.recv()
+            .map_err(|_| anyhow!("remote daemon request channel closed"))?
+    }
+
+    fn fetch_snapshot(&self) -> Result<DaemonSnapshot> {
+        let client = self.client.clone();
+        self.block_on(async move { client.snapshot().await })
+    }
+
+    fn rpc(&self, req: DaemonRequest) -> Result<()> {
+        let client = self.client.clone();
+        self.block_on(async move {
+            client.rpc(&req).await?;
+            Ok(())
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TuiTab {
@@ -37,6 +97,7 @@ enum TuiTab {
 
 pub struct AthenaTuiApp {
     store: AthenaStore,
+    remote: Option<RemoteDaemonState>,
     tab: TuiTab,
     selected_thread_idx: usize,
     composing: bool,
@@ -66,6 +127,7 @@ impl AthenaTuiApp {
 
         Self {
             store,
+            remote: None,
             tab: TuiTab::Chat,
             selected_thread_idx: 0,
             composing: false,
@@ -74,6 +136,99 @@ impl AthenaTuiApp {
             idle_polls: 0,
             status_flash,
         }
+    }
+
+    pub fn with_remote_daemon(store: AthenaStore, client: DaemonClient) -> Self {
+        let base_url = client.base_url.clone();
+        let remote = match RemoteDaemonState::new(client) {
+            Ok(state) => Some(state),
+            Err(err) => {
+                return Self {
+                    store,
+                    remote: None,
+                    tab: TuiTab::Chat,
+                    selected_thread_idx: 0,
+                    composing: false,
+                    composer_buf: String::new(),
+                    frame_tick: 0,
+                    idle_polls: 0,
+                    status_flash: format!(
+                        "Failed to initialize remote runtime ({base_url}): {err}"
+                    ),
+                };
+            }
+        };
+
+        let mut app = Self {
+            store,
+            remote,
+            tab: TuiTab::Chat,
+            selected_thread_idx: 0,
+            composing: false,
+            composer_buf: String::new(),
+            frame_tick: 0,
+            idle_polls: 0,
+            status_flash: format!("Connecting to remote daemon {base_url}…"),
+        };
+        app.refresh_remote_snapshot();
+        app
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    fn remote_base_url(&self) -> Option<&str> {
+        self.remote.as_ref().map(|r| r.client.base_url.as_str())
+    }
+
+    fn refresh_remote_snapshot(&mut self) {
+        let Some(remote) = self.remote.as_ref() else {
+            return;
+        };
+        let base_url = remote.client.base_url.clone();
+        match remote.fetch_snapshot() {
+            Ok(snapshot) => {
+                if let Err(err) = self.apply_remote_snapshot(&snapshot) {
+                    self.status_flash = format!("Remote cache update failed ({base_url}): {err}");
+                } else {
+                    self.status_flash = format!(
+                        "Synced remote {} ({} projects, {} threads, {} envs, {} autos) · [r] refresh, [i] compose, [a]/[x] approval, [q] quit",
+                        base_url,
+                        snapshot.projects.len(),
+                        snapshot.threads.len(),
+                        snapshot.environments.len(),
+                        snapshot.automations.len(),
+                    );
+                }
+            }
+            Err(err) => {
+                self.status_flash =
+                    format!("Remote sync failed ({base_url}): {err} · press [r] to retry");
+            }
+        }
+    }
+
+    fn apply_remote_snapshot(&mut self, snapshot: &DaemonSnapshot) -> Result<()> {
+        for project in &snapshot.projects {
+            self.store.upsert_project(project)?;
+        }
+        for thread in &snapshot.threads {
+            self.store.upsert_thread(thread)?;
+        }
+        for env in &snapshot.environments {
+            self.store.upsert_environment(env)?;
+        }
+        for auto in &snapshot.automations {
+            self.store.upsert_automation(auto)?;
+        }
+        let len = self.current_threads().len();
+        if len == 0 {
+            self.selected_thread_idx = 0;
+        } else if self.selected_thread_idx >= len {
+            self.selected_thread_idx = len - 1;
+        }
+        Ok(())
     }
 
     pub fn run(&mut self) -> Result<()> {
@@ -160,6 +315,13 @@ impl AthenaTuiApp {
             KeyCode::Char('s') => self.settle_selected()?,
             KeyCode::Char('A') => self.archive_selected()?,
             KeyCode::Char('n') => self.create_new_thread()?,
+            KeyCode::Char('r') => {
+                if self.is_remote() {
+                    self.refresh_remote_snapshot();
+                } else {
+                    self.status_flash = "Refreshed local workspace state".into();
+                }
+            }
             _ => {}
         }
         Ok(false)
@@ -320,10 +482,31 @@ impl AthenaTuiApp {
             return Ok(());
         };
         self.store.resolve_approval_request(&request_id, &decision)?;
-        self.status_flash = format!(
-            "{} approval for `{tool_name}` ({request_id})",
-            decision.label()
-        );
+        if let Some(remote) = self.remote.as_ref() {
+            let req = DaemonRequest::ResolveApproval {
+                request_id: request_id.clone(),
+                decision: decision.clone(),
+            };
+            match remote.rpc(req) {
+                Ok(()) => {
+                    self.status_flash = format!(
+                        "{} remote approval for `{tool_name}` ({request_id})",
+                        decision.label()
+                    );
+                }
+                Err(err) => {
+                    self.status_flash = format!(
+                        "{} local cache, remote ResolveApproval failed for `{tool_name}` ({request_id}): {err}",
+                        decision.label()
+                    );
+                }
+            }
+        } else {
+            self.status_flash = format!(
+                "{} approval for `{tool_name}` ({request_id})",
+                decision.label()
+            );
+        }
         Ok(())
     }
 
@@ -387,20 +570,40 @@ impl AthenaTuiApp {
         if let Some(thread) = self.selected_thread() {
             self.store
                 .append_chat_item(&thread.id, ChatItemKind::UserMessage { text: text.clone() })?;
-            self.store.append_chat_item(
-                &thread.id,
-                ChatItemKind::AssistantMessage {
-                    text: format!(
-                        "[CLI mode · {}] Recorded prompt (`{}` mode): {}",
-                        thread.active_model.display_name,
-                        thread.follow_up_mode.label(),
-                        text
-                    ),
-                    model_display: thread.active_model.display_name,
-                    tokens: 64,
-                },
-            )?;
-            self.status_flash = "Dispatched message".into();
+            if let Some(remote) = self.remote.as_ref() {
+                let req = DaemonRequest::SendTurn {
+                    thread_id: thread.id.clone(),
+                    prompt: text,
+                    permission_mode: Some(thread.permission_mode),
+                    use_live_cli: true,
+                };
+                match remote.rpc(req) {
+                    Ok(()) => {
+                        self.status_flash = format!(
+                            "Dispatched remote turn on `{}` ({}) · press [r] to refresh",
+                            thread.title, remote.client.base_url
+                        );
+                    }
+                    Err(err) => {
+                        self.status_flash = format!("Remote SendTurn failed: {err}");
+                    }
+                }
+            } else {
+                self.store.append_chat_item(
+                    &thread.id,
+                    ChatItemKind::AssistantMessage {
+                        text: format!(
+                            "[CLI mode · {}] Recorded prompt (`{}` mode): {}",
+                            thread.active_model.display_name,
+                            thread.follow_up_mode.label(),
+                            text
+                        ),
+                        model_display: thread.active_model.display_name,
+                        tokens: 64,
+                    },
+                )?;
+                self.status_flash = "Dispatched message".into();
+            }
         }
         Ok(())
     }
@@ -429,6 +632,19 @@ impl AthenaTuiApp {
             .split(area);
 
         // Header Tabs
+        let header_title: Line<'_> = if let Some(base_url) = self.remote_base_url() {
+            Line::from(vec![
+                Span::raw(" ATHENA ADE · TERMINAL MODE "),
+                Span::styled(
+                    format!("[REMOTE: {base_url}] "),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ])
+        } else {
+            Line::from(" ATHENA ADE · TERMINAL MODE ")
+        };
         let tabs = Tabs::new(vec![
             "[1] Chat & Inbox",
             "[2] Swarm & Teamwork",
@@ -436,11 +652,7 @@ impl AthenaTuiApp {
             "[4] Automations",
         ])
         .select(self.tab as usize)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" ATHENA ADE · TERMINAL MODE "),
-        )
+        .block(Block::default().borders(Borders::ALL).title(header_title))
         .highlight_style(
             Style::default()
                 .fg(Color::Cyan)
@@ -1391,5 +1603,176 @@ mod tests {
             .flat_map(|y| (0..buf.area.width).map(move |x| &buf[(x, y)]))
             .any(|cell| cell.fg == AMBER && cell.symbol() == "A");
         assert!(has_amber, "expected amber styling for pending approval");
+        assert!(!app.is_remote());
+        assert!(!rendered.contains("[REMOTE:"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_remote_daemon_syncs_snapshot_renders_badge_and_forwards_rpcs() {
+        use athena_core::Project;
+        use athena_daemon::{AthenaDaemon, DaemonConfig};
+        use athena_store::{StoredAutomation, StoredEnvironment};
+        use std::net::SocketAddr;
+
+        let daemon_store = AthenaStore::open_in_memory().expect("daemon store");
+        let project = Project::new("Remote Project", "/tmp/remote-repo", "main");
+        daemon_store.upsert_project(&project).unwrap();
+
+        let model = ModelRef::default_catalog().into_iter().next().unwrap();
+        let mut thread = Thread::new(
+            project.id.clone(),
+            "Remote Daemon Session",
+            model.clone(),
+            "env-remote",
+        );
+        thread.worktree_branch = Some("athena/remote-tui".into());
+        daemon_store.upsert_thread(&thread).unwrap();
+
+        daemon_store
+            .upsert_environment(&StoredEnvironment {
+                id: "env-remote".into(),
+                name: "remote-gpu-node".into(),
+                kind: "Tailscale".into(),
+                host: "100.64.0.9".into(),
+                port: 22,
+                user: "athena".into(),
+                tags: vec!["gpu".into()],
+                online: true,
+                cpu_pct: 12.5,
+                mem_pct: 34.0,
+                active_agents: 1,
+                latency_ms: 8,
+                pinned_project_id: Some(project.id.clone()),
+            })
+            .unwrap();
+
+        daemon_store
+            .upsert_automation(&StoredAutomation {
+                id: "auto-remote-1".into(),
+                name: "Nightly Remote Sweep".into(),
+                trigger_kind: "Cron".into(),
+                schedule_expr: "0 3 * * *".into(),
+                action_kind: "RunShellCommand".into(),
+                action_payload: "cargo test".into(),
+                enabled: true,
+                last_run_at: None,
+                last_status: None,
+            })
+            .unwrap();
+
+        let config = DaemonConfig {
+            bind_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            repo_root: std::env::temp_dir(),
+            bearer_token: Some("tui-remote-secret".into()),
+            enable_scheduler: false,
+            ..DaemonConfig::default()
+        };
+        let daemon = AthenaDaemon::new(daemon_store.clone(), config).expect("create daemon");
+        let handle = daemon.start().await.expect("start daemon");
+        let base_url = handle.base_url();
+
+        let cache_store = AthenaStore::open_in_memory().expect("cache store");
+        let client = DaemonClient::new(base_url.clone(), Some("tui-remote-secret".into()));
+        let mut app = AthenaTuiApp::with_remote_daemon(cache_store.clone(), client);
+
+        assert!(app.is_remote());
+        assert_eq!(cache_store.list_projects().unwrap().len(), 1);
+        assert_eq!(cache_store.list_projects().unwrap()[0].name, "Remote Project");
+        assert_eq!(cache_store.list_threads(None).unwrap().len(), 1);
+        assert_eq!(
+            cache_store.list_threads(None).unwrap()[0].title,
+            "Remote Daemon Session"
+        );
+        assert_eq!(cache_store.list_environments().unwrap().len(), 1);
+        assert_eq!(
+            cache_store.list_environments().unwrap()[0].name,
+            "remote-gpu-node"
+        );
+        assert_eq!(cache_store.list_automations().unwrap().len(), 1);
+        assert_eq!(
+            cache_store.list_automations().unwrap()[0].name,
+            "Nightly Remote Sweep"
+        );
+
+        // Render with TestBackend and verify [REMOTE: <base_url>] header badge and synced thread.
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let rendered = buffer_text(&terminal);
+        let expected_badge = format!("[REMOTE: {base_url}]");
+        assert!(
+            rendered.contains(&expected_badge),
+            "expected header badge `{expected_badge}` in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Remote Daemon Session"),
+            "expected synced thread in:\n{rendered}"
+        );
+
+        // [r] refreshes snapshot from the live daemon and picks up newly added threads.
+        let mut second_thread = Thread::new(
+            project.id.clone(),
+            "Refreshed Remote Thread",
+            model,
+            "env-remote",
+        );
+        second_thread.updated_at = Utc::now() + Duration::seconds(5);
+        daemon_store.upsert_thread(&second_thread).unwrap();
+        app.handle_key(KeyCode::Char('r')).unwrap();
+        let cached_titles: Vec<String> = cache_store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.title)
+            .collect();
+        assert!(cached_titles.iter().any(|t| t == "Refreshed Remote Thread"));
+
+        // [a] forwards DaemonRequest::ResolveApproval to the remote daemon.
+        app.select_thread_by_id(&thread.id);
+        let pending_req = StoredApprovalRequest {
+            id: "remote-req-1".into(),
+            thread_id: thread.id.clone(),
+            tool_name: "shell_exec".into(),
+            summary: "cargo check".into(),
+            options: vec!["Allow once".into(), "Deny".into()],
+            decision: ApprovalDecision::Pending,
+            subagent_role: None,
+            created_at: Utc::now(),
+            resolved_at: None,
+        };
+        daemon_store.upsert_approval_request(&pending_req).unwrap();
+        cache_store.upsert_approval_request(&pending_req).unwrap();
+
+        app.handle_key(KeyCode::Char('a')).unwrap();
+        assert!(
+            app.status_flash.contains("Allowed remote approval"),
+            "unexpected status_flash: {}",
+            app.status_flash
+        );
+        let daemon_reqs = daemon_store.list_approval_requests(&thread.id).unwrap();
+        assert_eq!(daemon_reqs.len(), 1);
+        assert_eq!(daemon_reqs[0].decision, ApprovalDecision::AllowOnce);
+
+        // Composer submit while remote sends DaemonRequest::SendTurn over RPC.
+        app.handle_key(KeyCode::Char('i')).unwrap();
+        for ch in "Ping remote daemon".chars() {
+            app.handle_key(KeyCode::Char(ch)).unwrap();
+        }
+        app.handle_key(KeyCode::Enter).unwrap();
+        assert!(
+            app.status_flash.contains("Dispatched remote turn"),
+            "unexpected status_flash: {}",
+            app.status_flash
+        );
+        let daemon_items = daemon_store.list_chat_items(&thread.id).unwrap();
+        assert!(
+            daemon_items.iter().any(|item| matches!(
+                &item.kind,
+                ChatItemKind::UserMessage { text } if text == "Ping remote daemon"
+            )),
+            "expected remote daemon store to record SendTurn prompt"
+        );
+
+        handle.shutdown().await;
     }
 }

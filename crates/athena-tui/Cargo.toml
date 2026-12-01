@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 athena-agents = { path = "../athena-agents" }
 athena-core = { path = "../athena-core" }
+athena-daemon = { path = "../athena-daemon" }
 athena-env = { path = "../athena-env" }
 athena-git = { path = "../athena-git" }
 athena-store = { path = "../athena-store" }
@@ -15,4 +16,5 @@ athena-swarm = { path = "../athena-swarm" }
 chrono.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
+tokio.workspace = true
 uuid.workspace = true

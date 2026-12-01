@@ -59,7 +59,12 @@ pub fn render_devices(
         let udid = dev.id.clone();
         let udid_url = dev.id.clone();
         let udid_dark = dev.id.clone();
+        let udid_stream = dev.id.clone();
         let udid_shot = dev.id.clone();
+        let is_streaming = ws
+            .sim_stream
+            .as_ref()
+            .is_some_and(|s| s.udid() == dev.id && s.is_running());
         let booted = dev.state.eq_ignore_ascii_case("Booted");
         let platform_tag = match dev.platform {
             DevicePlatform::Ios => "iOS",
@@ -137,6 +142,21 @@ pub fn render_devices(
                                     this.toggle_device_appearance(&udid_dark, true, cx);
                                 }),
                             ),
+                        )
+                        .child(
+                            glass_pill_btn(
+                                ("stream-dev", idx),
+                                if is_streaming { "■ Stop Live" } else { "▶ Live" },
+                                is_streaming,
+                                Some(if is_streaming {
+                                    AthenaTheme::status_rose()
+                                } else {
+                                    AthenaTheme::status_emerald()
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_device_live_stream(&udid_stream, cx);
+                            })),
                         )
                         .child(
                             glass_pill_btn(

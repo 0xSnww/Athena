@@ -61,6 +61,8 @@ async fn spawn_test_daemon(
         bearer_token,
         max_permission_mode,
         enable_scheduler: false,
+        preview_bridge: None,
+        use_live_cli: false,
     };
     let daemon = AthenaDaemon::new(store, config).expect("create AthenaDaemon");
     daemon
@@ -316,7 +318,7 @@ async fn mcp_endpoint_tools_list_thread_list_and_auth_rejection() {
         .await
         .expect("tools/list");
     let tools = list_resp["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 23);
 
     // Authorized `tools/call` -> `athena_thread_list`.
     let call_resp = client
@@ -600,6 +602,265 @@ async fn concurrent_turns_steer_cancel_and_approval_resolution() {
             .unwrap()
             .contains("Focus on zero warnings"),
         "expected steered text in t1 output: {t1_completed:?}"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_delegate_task_sync_executes_live_via_local_delegation_runtime() {
+    let store = AthenaStore::open_in_memory().unwrap();
+    let model = athena_core::ModelRef::default_catalog().remove(0);
+    let thread = Thread::new("proj-del", "Live delegation parent", model, "env-local");
+    store.upsert_thread(&thread).unwrap();
+
+    let token = "delegate-secret-1";
+    let handle = spawn_test_daemon(
+        store.clone(),
+        std::env::temp_dir(),
+        Some(token.into()),
+        PermissionMode::AutoAcceptEdits,
+    )
+    .await;
+
+    assert_eq!(handle.mcp_url(), format!("{}/mcp", handle.base_url()));
+    assert_eq!(handle.bearer_token(), Some(token));
+    assert_eq!(handle.daemon().mcp_url(), handle.mcp_url());
+
+    let mut ev_rx = handle.daemon.subscribe_events();
+    let client = DaemonClient::new(handle.base_url(), Some(token.into()));
+
+    let resp = client
+        .mcp_call(json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "athena_delegate_task",
+                "arguments": {
+                    "thread_id": thread.id,
+                    "role": "QA Verifier",
+                    "prompt": "Verify live delegation over daemon MCP",
+                    "mode": "sync",
+                    "permission_mode": "Full access"
+                }
+            }
+        }))
+        .await
+        .expect("POST /mcp athena_delegate_task");
+
+    assert_eq!(resp["result"]["isError"], false, "unexpected error: {resp}");
+    let payload_text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    let payload: Value = serde_json::from_str(payload_text).unwrap();
+    assert_eq!(payload["executed"], true);
+    assert_eq!(payload["status"], "Completed");
+    assert_eq!(payload["clamped"], true);
+    assert_eq!(payload["effective_permission_mode"], "Auto-accept edits");
+    let output = payload["output"].as_str().expect("expected subagent output");
+    assert!(
+        output.contains("Verify live delegation over daemon MCP"),
+        "unexpected subagent output: {output}"
+    );
+
+    let task_id = payload["task_id"].as_str().unwrap().to_string();
+    let stored_subagents = handle.store().list_subagents().unwrap();
+    let row = stored_subagents
+        .iter()
+        .find(|s| s.id == task_id)
+        .expect("persisted subagent row");
+    assert_eq!(row.status, "Completed");
+
+    // Confirm SubagentUpdated broadcast was emitted.
+    let mut saw_completed_subagent_ev = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if matches!(
+            ev,
+            DaemonEvent::SubagentUpdated { ref subagent_id, ref status }
+                if subagent_id == &task_id && status == "Completed"
+        ) {
+            saw_completed_subagent_ev = true;
+            break;
+        }
+    }
+    assert!(
+        saw_completed_subagent_ev,
+        "expected DaemonEvent::SubagentUpdated(Completed)"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn preview_proxy_proxies_loopback_and_rejects_non_loopback_urls() {
+    // Spawn a real local loopback HTTP server to serve as the target dev server.
+    let preview_listener =
+        TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("bind local preview server");
+    let preview_addr = preview_listener.local_addr().unwrap();
+    let preview_router = axum::Router::new().route(
+        "/hello",
+        axum::routing::get(|| async {
+            (
+                axum::http::StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                "<h1>Loopback Preview OK</h1>",
+            )
+        }),
+    );
+    let preview_task = tokio::spawn(async move {
+        let _ = axum::serve(preview_listener, preview_router).await;
+    });
+
+    let store = AthenaStore::open_in_memory().unwrap();
+    let token = "preview-secret-77";
+    let handle = spawn_test_daemon(
+        store,
+        std::env::temp_dir(),
+        Some(token.into()),
+        PermissionMode::FullAccess,
+    )
+    .await;
+
+    let client = DaemonClient::new(handle.base_url(), Some(token.into()));
+    let http = reqwest::Client::new();
+
+    // 1. Proxies valid loopback URL using client.preview_proxy_url (query token auth).
+    let target_url = format!("http://{preview_addr}/hello?mode=dev");
+    let proxy_url = client.preview_proxy_url(&target_url);
+    let ok_resp = http
+        .get(&proxy_url)
+        .send()
+        .await
+        .expect("GET /api/preview/proxy");
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+    let ct = ok_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("text/html"), "unexpected content-type: {ct}");
+    let body = ok_resp.text().await.unwrap();
+    assert_eq!(body, "<h1>Loopback Preview OK</h1>");
+
+    // 2. Rejects unauthorized caller with 401.
+    let anon_client = DaemonClient::new(handle.base_url(), None);
+    let unauth_resp = http
+        .get(anon_client.preview_proxy_url(&target_url))
+        .send()
+        .await
+        .expect("unauth preview proxy");
+    assert_eq!(unauth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 3. Rejects cloud metadata & external URLs with 400 Bad Request.
+    for blocked in [
+        "http://169.254.169.254/latest/meta-data/",
+        "https://example.com/",
+        "http://0.0.0.0:8080/",
+    ] {
+        let blocked_resp = http
+            .get(client.preview_proxy_url(blocked))
+            .send()
+            .await
+            .expect("blocked preview proxy");
+        assert_eq!(
+            blocked_resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected HTTP 400 for blocked preview target {blocked}"
+        );
+    }
+
+    preview_task.abort();
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn daemon_client_subscribe_events_streams_live_events_over_ws() {
+    let store = AthenaStore::open_in_memory().unwrap();
+    let project = Project::new("WsHelperProj", std::env::temp_dir().to_string_lossy(), "main");
+    store.upsert_project(&project).unwrap();
+
+    let token = "ws-helper-secret";
+    let handle = spawn_test_daemon(
+        store,
+        std::env::temp_dir(),
+        Some(token.into()),
+        PermissionMode::FullAccess,
+    )
+    .await;
+
+    // Wrong token must fail WebSocket connection.
+    let bad_client = DaemonClient::new(handle.base_url(), Some("wrong-token".into()));
+    assert!(bad_client.subscribe_events().await.is_err());
+
+    // Valid token connects and streams live DaemonEvents.
+    let client = DaemonClient::new(handle.base_url(), Some(token.into()));
+    let mut rx = client
+        .subscribe_events()
+        .await
+        .expect("subscribe_events via DaemonClient");
+
+    let thread: Thread = serde_json::from_value(
+        client
+            .rpc(&DaemonRequest::CreateThread {
+                project_id: project.id.clone(),
+                title: "DaemonClient WS helper thread".into(),
+                create_worktree: false,
+                base_branch: None,
+                permission_mode: None,
+            })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    client
+        .rpc(&DaemonRequest::SendTurn {
+            thread_id: thread.id.clone(),
+            prompt: "Stream through DaemonClient helper".into(),
+            permission_mode: None,
+            use_live_cli: false,
+        })
+        .await
+        .unwrap();
+
+    let mut saw_started = false;
+    let mut saw_delta = false;
+    let mut completed_text = None;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                DaemonEvent::TurnStarted { thread_id, .. } if thread_id == thread.id => {
+                    saw_started = true;
+                }
+                DaemonEvent::TextDelta { thread_id, delta } if thread_id == thread.id => {
+                    if !delta.is_empty() {
+                        saw_delta = true;
+                    }
+                }
+                DaemonEvent::TurnCompleted {
+                    thread_id,
+                    full_text,
+                } if thread_id == thread.id => {
+                    completed_text = Some(full_text);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for DaemonClient::subscribe_events");
+
+    assert!(saw_started, "expected TurnStarted");
+    assert!(saw_delta, "expected TextDelta");
+    assert!(
+        completed_text
+            .as_deref()
+            .unwrap_or("")
+            .contains("Stream through DaemonClient helper"),
+        "unexpected completed_text: {completed_text:?}"
     );
 
     handle.shutdown().await;

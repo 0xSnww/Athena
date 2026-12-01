@@ -1,12 +1,19 @@
 //! Built-in MCP JSON-RPC 2.0 server exposing Athena ADE orchestration tools to agents.
 
+pub mod delegation;
 mod tools;
 
+pub use delegation::{
+    DelegatedTaskRequest, DelegatedTaskStatus, DelegationBackend, LocalDelegationRuntime,
+};
+
 use anyhow::Result;
+use athena_browser::PreviewBridge;
 use athena_core::PermissionMode;
 use athena_store::AthenaStore;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tools::{ToolDispatchError, dispatch_tool, tool_definitions};
 
@@ -79,6 +86,8 @@ pub struct McpServer {
     pub store: AthenaStore,
     pub repo_root: PathBuf,
     pub auth: McpAuthConfig,
+    pub delegation: Option<Arc<dyn DelegationBackend>>,
+    pub preview_bridge: Option<PreviewBridge>,
 }
 
 impl McpServer {
@@ -87,7 +96,22 @@ impl McpServer {
             store,
             repo_root,
             auth,
+            delegation: None,
+            preview_bridge: None,
         }
+    }
+
+    /// Attaches a live [`DelegationBackend`] so `athena_delegate_task`, `athena_task_status`,
+    /// and `athena_task_cancel` execute and manage real subagents.
+    pub fn with_delegation(mut self, delegation: Arc<dyn DelegationBackend>) -> Self {
+        self.delegation = Some(delegation);
+        self
+    }
+
+    /// Attaches a live [`PreviewBridge`] enabling the `athena_preview_*` browser automation tools.
+    pub fn with_preview_bridge(mut self, preview_bridge: PreviewBridge) -> Self {
+        self.preview_bridge = Some(preview_bridge);
+        self
     }
 
     /// Handles a JSON-RPC 2.0 request after verifying `Authorization` bearer credentials.
@@ -337,7 +361,7 @@ mod tests {
             }))
             .await;
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 23);
 
         let names: Vec<&str> = tools
             .iter()
@@ -349,11 +373,24 @@ mod tests {
             "athena_thread_launch",
             "athena_thread_send",
             "athena_delegate_task",
+            "athena_task_status",
+            "athena_task_cancel",
+            "athena_orchestrator_capabilities",
             "athena_worktree_list",
             "athena_worktree_create",
             "athena_teamwork_post",
             "athena_browser_inspect",
+            "athena_preview_status",
+            "athena_preview_navigate",
+            "athena_preview_click",
+            "athena_preview_type",
+            "athena_preview_eval",
+            "athena_preview_snapshot",
             "athena_device_list",
+            "athena_device_boot",
+            "athena_device_open_url",
+            "athena_device_screenshot",
+            "athena_device_appearance",
         ] {
             assert!(names.contains(&expected), "missing tool schema: {expected}");
         }
@@ -814,5 +851,431 @@ mod tests {
         assert!(devices_payload["devices"].is_array());
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn live_delegation_runtime_executes_sync_and_cancels_async_tasks() {
+        let repo = init_temp_git_repo("live-delegation");
+        let store = AthenaStore::open_in_memory().unwrap();
+        let proj = Project::new("DelegationRepo", repo.to_string_lossy().to_string(), "main");
+        store.upsert_project(&proj).unwrap();
+
+        let thread = Thread::new(
+            &proj.id,
+            "Orchestrator parent thread",
+            ModelRef::default_catalog().remove(0),
+            "env-local",
+        );
+        store.upsert_thread(&thread).unwrap();
+
+        let runtime = Arc::new(
+            LocalDelegationRuntime::new(
+                store.clone(),
+                repo.clone(),
+                Some("http://127.0.0.1:4190/mcp".into()),
+                Some("tok-live".into()),
+                false,
+            )
+            .with_max_permission_ceiling(PermissionMode::Auto),
+        );
+
+        let server = McpServer::new(
+            store.clone(),
+            repo.clone(),
+            McpAuthConfig::new(None, PermissionMode::Auto),
+        )
+        .with_delegation(runtime);
+
+        // 1. Synchronous delegation with worktree isolation waits for completion & returns output.
+        let sync_resp = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_delegate_task",
+                    "arguments": {
+                        "thread_id": thread.id,
+                        "role": "Sync Verifier",
+                        "prompt": "Check cargo build health",
+                        "model": "Claude Sonnet 4.5",
+                        "isolation": "worktree",
+                        "mode": "sync"
+                    }
+                }
+            }))
+            .await;
+        let (sync_payload, sync_err) = parse_tool_payload(&sync_resp);
+        assert!(!sync_err, "sync delegate failed: {sync_payload}");
+        assert_eq!(sync_payload["executed"], true);
+        assert_eq!(sync_payload["mode"], "sync");
+        assert_eq!(sync_payload["isolation"], "worktree");
+        assert_eq!(sync_payload["status"], "Completed");
+        assert_eq!(sync_payload["progress_pct"], 100);
+        let sync_output = sync_payload["output"]
+            .as_str()
+            .expect("sync delegation should return full output");
+        assert!(sync_output.contains("Check cargo build health"));
+        let sync_wt = sync_payload["worktree_path"]
+            .as_str()
+            .expect("worktree isolation should create a worktree");
+        assert!(sync_wt.contains(".athena-worktrees"));
+        assert!(std::path::Path::new(sync_wt).exists());
+
+        let sync_task_id = sync_payload["task_id"].as_str().unwrap().to_string();
+        let stored_sync = store
+            .list_subagents()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == sync_task_id)
+            .expect("sync subagent persisted in store");
+        assert_eq!(stored_sync.status, "Completed");
+        assert_eq!(stored_sync.progress_pct, 100);
+
+        // 2. Asynchronous delegation returns immediately, reports status, and cancels cleanly.
+        let long_prompt = "inspect ".repeat(80);
+        let async_resp = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_delegate_task",
+                    "arguments": {
+                        "thread_id": thread.id,
+                        "role": "Async Scanner",
+                        "prompt": long_prompt,
+                        "model": "Claude Sonnet 4.5",
+                        "isolation": "inherit",
+                        "mode": "async"
+                    }
+                }
+            }))
+            .await;
+        let (async_payload, async_err) = parse_tool_payload(&async_resp);
+        assert!(!async_err, "async delegate failed: {async_payload}");
+        assert_eq!(async_payload["executed"], true);
+        assert_eq!(async_payload["mode"], "async");
+        assert_eq!(async_payload["status"], "Running");
+
+        let async_task_id = async_payload["task_id"].as_str().unwrap().to_string();
+
+        let status_resp = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_task_status",
+                    "arguments": { "task_id": async_task_id }
+                }
+            }))
+            .await;
+        let (status_payload, status_err) = parse_tool_payload(&status_resp);
+        assert!(!status_err);
+        assert_eq!(status_payload["task_id"], async_task_id);
+        assert_eq!(status_payload["source"], "live");
+        assert_eq!(status_payload["status"], "Running");
+
+        let cancel_resp = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_task_cancel",
+                    "arguments": { "task_id": async_task_id }
+                }
+            }))
+            .await;
+        let (cancel_payload, cancel_err) = parse_tool_payload(&cancel_resp);
+        assert!(!cancel_err, "task cancel failed: {cancel_payload}");
+        assert_eq!(cancel_payload["cancelled"], true);
+        assert_eq!(cancel_payload["status"], "Cancelled");
+
+        let post_cancel_status = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_task_status",
+                    "arguments": { "task_id": async_task_id }
+                }
+            }))
+            .await;
+        let (post_payload, post_err) = parse_tool_payload(&post_cancel_status);
+        assert!(!post_err);
+        assert_eq!(post_payload["status"], "Cancelled");
+
+        let stored_async = store
+            .list_subagents()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == async_task_id)
+            .expect("async subagent persisted in store");
+        assert_eq!(stored_async.status, "Cancelled");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[tokio::test]
+    async fn orchestrator_capabilities_returns_clis_models_environments_and_flags() {
+        let store = AthenaStore::open_in_memory().unwrap();
+        store
+            .upsert_environment(&athena_store::StoredEnvironment {
+                id: "env-gpu-1".into(),
+                name: "GPU Build Box".into(),
+                kind: "ssh".into(),
+                host: "gpu.internal".into(),
+                port: 22,
+                user: "builder".into(),
+                tags: vec!["linux".into(), "cuda".into()],
+                online: true,
+                cpu_pct: 22.0,
+                mem_pct: 48.0,
+                active_agents: 1,
+                latency_ms: 14,
+                pinned_project_id: None,
+            })
+            .unwrap();
+
+        let headless_server = McpServer::new(
+            store.clone(),
+            std::env::temp_dir(),
+            McpAuthConfig::new(None, PermissionMode::AutoAcceptEdits),
+        );
+
+        let resp = headless_server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 200,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_orchestrator_capabilities",
+                    "arguments": {}
+                }
+            }))
+            .await;
+        let (payload, is_err) = parse_tool_payload(&resp);
+        assert!(!is_err, "capabilities call failed: {payload}");
+        assert!(payload["installed_clis"].as_array().unwrap().len() >= 3);
+        assert!(payload["models"].as_array().unwrap().len() >= 7);
+        assert_eq!(payload["environments"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["environments"][0]["id"], "env-gpu-1");
+        assert_eq!(payload["browser_automation_available"], false);
+        assert_eq!(payload["device_tools_available"], true);
+        assert_eq!(payload["max_permission_mode"], "Auto-accept edits");
+
+        let bridge_server = headless_server.with_preview_bridge(PreviewBridge::new());
+        let resp2 = bridge_server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_orchestrator_capabilities",
+                    "arguments": {}
+                }
+            }))
+            .await;
+        let (payload2, is_err2) = parse_tool_payload(&resp2);
+        assert!(!is_err2);
+        assert_eq!(payload2["browser_automation_available"], true);
+    }
+
+    #[tokio::test]
+    async fn preview_tools_drive_bridge_and_enforce_user_take_control() {
+        use athena_browser::{BrowserState, PreviewCommand, PreviewStatusSnapshot};
+        use std::time::Duration;
+
+        // 1. Headless server without a PreviewBridge returns a clear headless error.
+        let headless = test_server(McpAuthConfig::default());
+        let headless_resp = headless
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 300,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_preview_status",
+                    "arguments": {}
+                }
+            }))
+            .await;
+        let (headless_payload, headless_err) = parse_tool_payload(&headless_resp);
+        assert!(headless_err);
+        assert!(
+            headless_payload
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("no active browser bridge")
+        );
+
+        // 2. Live PreviewBridge round-trips status, navigate, and click, then rejects on Take Control.
+        let bridge = PreviewBridge::new();
+        let worker_bridge = bridge.clone();
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = stop_flag.clone();
+
+        let ui_loop = tokio::spawn(async move {
+            let mut state = BrowserState::default();
+            state.url = "http://localhost:3000".into();
+            state.title = "Athena Preview".into();
+
+            while !worker_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                for req in worker_bridge.try_drain() {
+                    state.user_override_control = worker_bridge.user_override_control();
+                    match &req.command {
+                        PreviewCommand::GetStatus => {
+                            let snap = PreviewStatusSnapshot::from_browser_state(&state);
+                            req.respond_ok(serde_json::to_value(snap).unwrap());
+                        }
+                        PreviewCommand::Navigate { url } => {
+                            let target = url.clone();
+                            state.url = target.clone();
+                            req.respond_ok(json!({ "navigated": true, "url": target }));
+                        }
+                        PreviewCommand::ClickSelector { selector } => {
+                            let sel = selector.clone();
+                            req.respond_ok(json!({ "clicked": true, "selector": sel }));
+                        }
+                        PreviewCommand::TypeText { selector, text } => {
+                            let sel = selector.clone();
+                            let len = text.len();
+                            req.respond_ok(json!({
+                                "typed": true,
+                                "selector": sel,
+                                "length": len
+                            }));
+                        }
+                        PreviewCommand::EvalJs { script } => {
+                            let res = script.clone();
+                            req.respond_ok(json!({ "result": res }));
+                        }
+                        PreviewCommand::CaptureSnapshot => {
+                            req.respond_ok(json!({
+                                "title": state.title,
+                                "url": state.url,
+                                "elements": []
+                            }));
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let server = test_server(McpAuthConfig::default()).with_preview_bridge(bridge.clone());
+
+        let status_resp = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 301,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_preview_status",
+                    "arguments": {}
+                }
+            }))
+            .await;
+        let (status_payload, status_err) = parse_tool_payload(&status_resp);
+        assert!(!status_err, "preview status failed: {status_payload}");
+        assert_eq!(status_payload["active_url"], "http://localhost:3000");
+        assert_eq!(status_payload["user_override_control"], false);
+
+        let nav_resp = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 302,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_preview_navigate",
+                    "arguments": { "url": "http://localhost:3000/dashboard" }
+                }
+            }))
+            .await;
+        let (nav_payload, nav_err) = parse_tool_payload(&nav_resp);
+        assert!(!nav_err, "preview navigate failed: {nav_payload}");
+        assert_eq!(nav_payload["navigated"], true);
+        assert_eq!(nav_payload["url"], "http://localhost:3000/dashboard");
+
+        let click_resp = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 303,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_preview_click",
+                    "arguments": { "selector": "button#deploy" }
+                }
+            }))
+            .await;
+        let (click_payload, click_err) = parse_tool_payload(&click_resp);
+        assert!(!click_err, "preview click failed: {click_payload}");
+        assert_eq!(click_payload["clicked"], true);
+        assert_eq!(click_payload["selector"], "button#deploy");
+
+        // User activates Take Control -> mutating actions are politely rejected with UserHasControl.
+        bridge.set_user_override_control(true);
+
+        let blocked_click = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 304,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_preview_click",
+                    "arguments": { "selector": "button#deploy" }
+                }
+            }))
+            .await;
+        let (blocked_payload, blocked_err) = parse_tool_payload(&blocked_click);
+        assert!(blocked_err);
+        let blocked_msg = blocked_payload.as_str().unwrap();
+        assert!(
+            blocked_msg.contains("UserHasControl"),
+            "expected UserHasControl message, got: {blocked_msg}"
+        );
+
+        let blocked_nav = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 305,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_preview_navigate",
+                    "arguments": { "url": "http://localhost:3000/other" }
+                }
+            }))
+            .await;
+        let (blocked_nav_payload, blocked_nav_err) = parse_tool_payload(&blocked_nav);
+        assert!(blocked_nav_err);
+        assert!(
+            blocked_nav_payload
+                .as_str()
+                .unwrap()
+                .contains("UserHasControl")
+        );
+
+        // Read-only athena_preview_status still succeeds while Take Control is active.
+        let status_while_locked = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 306,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_preview_status",
+                    "arguments": {}
+                }
+            }))
+            .await;
+        let (locked_payload, locked_err) = parse_tool_payload(&status_while_locked);
+        assert!(!locked_err);
+        assert_eq!(locked_payload["user_override_control"], true);
+        assert_eq!(locked_payload["active_url"], "http://localhost:3000/dashboard");
+
+        stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = ui_loop.await;
     }
 }

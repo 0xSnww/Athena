@@ -1,5 +1,8 @@
 use crate::{SwarmWorker, SwarmWorkspaceMode, TeamworkPost};
-use athena_agents::{AgentEvent, AgentRunner, TurnRequest};
+use athena_agents::{
+    AgentEvent, AgentRunner, OrchestrationInstructionContext, TurnExtras, TurnRequest,
+    build_orchestration_sections, build_system_prompt,
+};
 use athena_core::{ModelRef, PermissionMode};
 use athena_git::GitWorktreeManager;
 use std::path::{Path, PathBuf};
@@ -14,12 +17,38 @@ pub enum SwarmExecEvent {
         last_action: String,
         elapsed_secs: u64,
     },
+    SubagentWorktree {
+        subagent_id: String,
+        worktree_path: String,
+        worktree_branch: Option<String>,
+    },
+    SubagentOutput {
+        subagent_id: String,
+        full_text: String,
+    },
     WorkerState {
         worker_name: String,
         state: String,
         worktree_path: Option<String>,
     },
     BoardMessage(TeamworkPost),
+}
+
+/// Cloneable cancellation token bound to a running [`SwarmRunHandle`].
+#[derive(Clone)]
+pub struct SwarmCancelToken {
+    cancel_tx: watch::Sender<bool>,
+}
+
+impl SwarmCancelToken {
+    /// Signals cancellation to abort the underlying agent turn(s) and child process(es).
+    pub fn cancel(&self) {
+        let _ = self.cancel_tx.send(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancel_tx.borrow()
+    }
 }
 
 /// Live handle to a running subagent, Swarm worker, or parallel `@mention` broadcast wave.
@@ -35,6 +64,30 @@ impl SwarmRunHandle {
     pub fn cancel(&self) {
         let _ = self.cancel_tx.send(true);
     }
+
+    /// Returns a cloneable cancellation token for cancelling this run independently of `rx`.
+    pub fn cancel_token(&self) -> SwarmCancelToken {
+        SwarmCancelToken {
+            cancel_tx: self.cancel_tx.clone(),
+        }
+    }
+}
+
+/// Full launch configuration for [`SwarmExecutionEngine::spawn_subagent_with_options`].
+#[derive(Debug, Clone)]
+pub struct SubagentLaunchOptions {
+    pub subagent_id: String,
+    pub role: String,
+    pub prompt: String,
+    pub model_name: String,
+    pub cwd: PathBuf,
+    pub permission_mode: PermissionMode,
+    pub max_permission_ceiling: PermissionMode,
+    pub use_live_cli: bool,
+    pub mcp_server_url: Option<String>,
+    pub mcp_bearer_token: Option<String>,
+    pub isolation_worktree: bool,
+    pub repo_root: Option<PathBuf>,
 }
 
 /// Resolves only when `cancel_rx` observes `true`. If the sender is dropped without cancelling
@@ -69,25 +122,52 @@ impl SwarmExecutionEngine {
             .unwrap_or_else(|| catalog.into_iter().next().unwrap())
     }
 
-    /// Spawns a live subagent task with explicit permission clamping and real process cancellation.
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_subagent_controlled(
-        subagent_id: String,
-        role: String,
-        prompt: String,
-        model_name: String,
-        cwd: PathBuf,
-        permission_mode: PermissionMode,
-        max_permission_ceiling: PermissionMode,
-        use_live_cli: bool,
-    ) -> SwarmRunHandle {
+    /// Builds delegated-child [`TurnExtras`] with `is_delegated_child: true` so the subagent
+    /// receives child-scoped orchestration instructions and does not recursively spawn subagents.
+    pub fn build_subagent_turn_extras(
+        model: &ModelRef,
+        clamped_permission: PermissionMode,
+        mcp_server_url: Option<&str>,
+        mcp_bearer_token: Option<String>,
+        worktree_branch: Option<String>,
+    ) -> TurnExtras {
+        let mut instruction_context =
+            OrchestrationInstructionContext::for_model(model, clamped_permission);
+        instruction_context.worktree_branch = worktree_branch;
+        instruction_context.has_athena_mcp = mcp_server_url
+            .map(str::trim)
+            .is_some_and(|url| !url.is_empty());
+        instruction_context.is_delegated_child = true;
+
+        let instruction_sections = build_orchestration_sections(&instruction_context);
+        let system_instructions = build_system_prompt(&instruction_context);
+
+        TurnExtras {
+            mcp_bearer_token,
+            system_instructions,
+            instruction_sections,
+            instruction_context: Some(instruction_context),
+            is_delegated_child: true,
+            provider_instance: None,
+        }
+    }
+
+    /// Spawns a live subagent with full launch options including optional collision-safe Git
+    /// worktree isolation, MCP server auth, delegated-child orchestration instructions, and
+    /// real process cancellation.
+    pub fn spawn_subagent_with_options(opts: SubagentLaunchOptions) -> SwarmRunHandle {
         let (tx, rx) = mpsc::unbounded_channel();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        let model = Self::resolve_model_by_name(&model_name);
-        let clamped_permission = permission_mode.clamp_to_ceiling(max_permission_ceiling);
+        let model = Self::resolve_model_by_name(&opts.model_name);
+        let clamped_permission = opts
+            .permission_mode
+            .clamp_to_ceiling(opts.max_permission_ceiling);
 
         tokio::spawn(async move {
             let started = std::time::Instant::now();
+            let subagent_id = opts.subagent_id;
+            let role = opts.role;
+
             if *cancel_rx.borrow() {
                 let _ = tx.send(SwarmExecEvent::SubagentProgress {
                     subagent_id,
@@ -111,17 +191,68 @@ impl SwarmExecutionEngine {
                 elapsed_secs: 0,
             });
 
-            let mut handle = AgentRunner::start_turn_with_request(TurnRequest {
-                model,
-                prompt,
-                cwd,
-                conversation_id: None,
-                permission_mode: clamped_permission,
-                history_prefix: None,
-                conversation_messages: Vec::new(),
-                use_live_cli,
-                mcp_server_url: None,
-            });
+            let mut effective_cwd = opts.cwd;
+            let mut worktree_branch: Option<String> = None;
+
+            if opts.isolation_worktree
+                && let Some(repo_root) = opts.repo_root
+            {
+                let slug = format!("subagent-{role}-{subagent_id}");
+                let wt_result = tokio::task::spawn_blocking(move || {
+                    if GitWorktreeManager::is_git_repo(&repo_root) {
+                        GitWorktreeManager::create_chat_worktree(&repo_root, &slug, None).ok()
+                    } else {
+                        None
+                    }
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some(wt) = wt_result {
+                    effective_cwd = PathBuf::from(&wt.path);
+                    worktree_branch = wt.branch.clone();
+                    let _ = tx.send(SwarmExecEvent::SubagentWorktree {
+                        subagent_id: subagent_id.clone(),
+                        worktree_path: wt.path,
+                        worktree_branch: wt.branch,
+                    });
+                }
+            }
+
+            if *cancel_rx.borrow() {
+                let _ = tx.send(SwarmExecEvent::SubagentProgress {
+                    subagent_id,
+                    status: "Cancelled".into(),
+                    progress_pct: 18,
+                    last_action: "Cancelled by coordinator".into(),
+                    elapsed_secs: started.elapsed().as_secs(),
+                });
+                return;
+            }
+
+            let extras = Self::build_subagent_turn_extras(
+                &model,
+                clamped_permission,
+                opts.mcp_server_url.as_deref(),
+                opts.mcp_bearer_token,
+                worktree_branch,
+            );
+
+            let mut handle = AgentRunner::start_turn_configured(
+                TurnRequest {
+                    model,
+                    prompt: opts.prompt,
+                    cwd: effective_cwd,
+                    conversation_id: None,
+                    permission_mode: clamped_permission,
+                    history_prefix: None,
+                    conversation_messages: Vec::new(),
+                    use_live_cli: opts.use_live_cli,
+                    mcp_server_url: opts.mcp_server_url,
+                },
+                extras,
+            );
             let mut pct: u8 = 25;
 
             loop {
@@ -176,6 +307,10 @@ impl SwarmExecutionEngine {
                                     .chars()
                                     .take(78)
                                     .collect::<String>();
+                                let _ = tx.send(SwarmExecEvent::SubagentOutput {
+                                    subagent_id: subagent_id.clone(),
+                                    full_text,
+                                });
                                 let _ = tx.send(SwarmExecEvent::SubagentProgress {
                                     subagent_id: subagent_id.clone(),
                                     status: "Completed".into(),
@@ -203,6 +338,34 @@ impl SwarmExecutionEngine {
         });
 
         SwarmRunHandle { rx, cancel_tx }
+    }
+
+    /// Spawns a live subagent task with explicit permission clamping and real process cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_subagent_controlled(
+        subagent_id: String,
+        role: String,
+        prompt: String,
+        model_name: String,
+        cwd: PathBuf,
+        permission_mode: PermissionMode,
+        max_permission_ceiling: PermissionMode,
+        use_live_cli: bool,
+    ) -> SwarmRunHandle {
+        Self::spawn_subagent_with_options(SubagentLaunchOptions {
+            subagent_id,
+            role,
+            prompt,
+            model_name,
+            cwd,
+            permission_mode,
+            max_permission_ceiling,
+            use_live_cli,
+            mcp_server_url: None,
+            mcp_bearer_token: None,
+            isolation_worktree: false,
+            repo_root: None,
+        })
     }
 
     /// Spawns a live subagent task streaming progress back to Athena Buddy.
@@ -638,7 +801,7 @@ mod tests {
                     first_completion_seen = true;
                     board_authors.insert(msg.author);
                 }
-                SwarmExecEvent::SubagentProgress { .. } => {}
+                _ => {}
             }
         }
 
@@ -696,5 +859,114 @@ mod tests {
 
         assert_eq!(stopped.len(), 2, "both workers should stop on wave cancel");
         assert_eq!(board_posts, 0, "cancelled wave should not emit completion board posts");
+    }
+
+    #[test]
+    fn subagent_turn_extras_mark_delegated_child_and_forward_bearer_token() {
+        let model = SwarmExecutionEngine::resolve_model_by_name("Claude Sonnet 4.5");
+        let extras = SwarmExecutionEngine::build_subagent_turn_extras(
+            &model,
+            PermissionMode::AutoAcceptEdits,
+            Some("http://127.0.0.1:4190/mcp"),
+            Some("tok-secret".into()),
+            Some("athena/subagent-test".into()),
+        );
+        assert!(extras.is_delegated_child);
+        assert_eq!(extras.mcp_bearer_token.as_deref(), Some("tok-secret"));
+        let ctx = extras
+            .instruction_context
+            .as_ref()
+            .expect("expected instruction context");
+        assert!(ctx.is_delegated_child);
+        assert!(ctx.has_athena_mcp);
+        assert_eq!(ctx.worktree_branch.as_deref(), Some("athena/subagent-test"));
+        assert!(!extras.instruction_sections.is_empty());
+        let sys = extras
+            .system_instructions
+            .as_deref()
+            .expect("expected system instructions");
+        assert!(sys.contains("delegated subagent"));
+        assert!(sys.contains("do not spawn further subagents"));
+    }
+
+    #[tokio::test]
+    async fn spawn_subagent_with_options_creates_isolated_worktree_and_emits_output() {
+        let repo = std::env::temp_dir().join(format!(
+            "athena-swarm-wt-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@athena.local"]);
+        run_git(&["config", "user.name", "Athena Test"]);
+        std::fs::write(repo.join("README.md"), "# Swarm test\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let mut handle = SwarmExecutionEngine::spawn_subagent_with_options(SubagentLaunchOptions {
+            subagent_id: "sub-iso-1".into(),
+            role: "Isolated Auditor".into(),
+            prompt: "Verify isolated worktree execution".into(),
+            model_name: "Claude Sonnet 4.5".into(),
+            cwd: repo.clone(),
+            permission_mode: PermissionMode::FullAccess,
+            max_permission_ceiling: PermissionMode::Auto,
+            use_live_cli: false,
+            mcp_server_url: Some("http://127.0.0.1:4190/mcp".into()),
+            mcp_bearer_token: Some("bearer-123".into()),
+            isolation_worktree: true,
+            repo_root: Some(repo.clone()),
+        });
+
+        let mut worktree_path: Option<String> = None;
+        let mut full_output: Option<String> = None;
+        let mut completed = false;
+
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_secs(5), handle.rx.recv()).await
+        {
+            match ev {
+                SwarmExecEvent::SubagentWorktree {
+                    worktree_path: wt, ..
+                } => {
+                    worktree_path = Some(wt);
+                }
+                SwarmExecEvent::SubagentOutput { full_text, .. } => {
+                    full_output = Some(full_text);
+                }
+                SwarmExecEvent::SubagentProgress { status, .. } if status == "Completed" => {
+                    completed = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(completed, "isolated subagent should complete");
+        let wt = worktree_path.expect("expected isolated worktree to be created");
+        assert!(
+            wt.contains(".athena-worktrees"),
+            "expected worktree under .athena-worktrees, got {wt}"
+        );
+        assert!(std::path::Path::new(&wt).exists());
+        let output = full_output.expect("expected full output event");
+        assert!(
+            output.contains(&wt),
+            "fallback output should reflect isolated worktree cwd ({wt}), got: {output}"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

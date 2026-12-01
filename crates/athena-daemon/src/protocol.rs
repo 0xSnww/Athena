@@ -147,6 +147,15 @@ pub enum DaemonEvent {
         thread_id: String,
         error: String,
     },
+    UsageLimit {
+        thread_id: String,
+        reset_at: Option<String>,
+        message: String,
+    },
+    SubagentUpdated {
+        subagent_id: String,
+        status: String,
+    },
     AutomationFired {
         automation_id: String,
         name: String,
@@ -181,5 +190,24 @@ mod tests {
         assert!(ev_json.contains("\"type\":\"checkpoint_captured\""));
         let ev_dec: DaemonEvent = serde_json::from_str(&ev_json).unwrap();
         assert_eq!(ev_dec, ev);
+
+        let limit_ev = DaemonEvent::UsageLimit {
+            thread_id: "t-1".into(),
+            reset_at: Some("2026-12-01T23:00:00Z".into()),
+            message: "Rate limit exceeded".into(),
+        };
+        let limit_json = serde_json::to_string(&limit_ev).unwrap();
+        assert!(limit_json.contains("\"type\":\"usage_limit\""));
+        let limit_dec: DaemonEvent = serde_json::from_str(&limit_json).unwrap();
+        assert_eq!(limit_dec, limit_ev);
+
+        let sub_ev = DaemonEvent::SubagentUpdated {
+            subagent_id: "sub-42".into(),
+            status: "Completed".into(),
+        };
+        let sub_json = serde_json::to_string(&sub_ev).unwrap();
+        assert!(sub_json.contains("\"type\":\"subagent_updated\""));
+        let sub_dec: DaemonEvent = serde_json::from_str(&sub_json).unwrap();
+        assert_eq!(sub_dec, sub_ev);
     }
 }

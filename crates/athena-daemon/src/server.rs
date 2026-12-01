@@ -1,3 +1,4 @@
+use crate::preview_tunnel::{build_preview_http_client, proxy_loopback_preview};
 use crate::protocol::{
     DaemonCapabilities, DaemonEvent, DaemonRequest, DaemonRpcResponse, DaemonSnapshot,
     HealthResponse,
@@ -5,14 +6,19 @@ use crate::protocol::{
 use anyhow::{Context, Result, anyhow, bail};
 use athena_agents::{
     AgentEvent, AgentRunner, AgentTurnHandle, ContextHandoffBuilder, DEFAULT_HANDOFF_TOKEN_BUDGET,
-    TurnRequest,
+    OrchestrationInstructionContext, TurnExtras, TurnRequest, build_orchestration_sections,
+    build_system_prompt,
 };
 use athena_automation::{AutomationAction, AutomationRule, AutomationScheduler, TriggerKind};
+use athena_browser::PreviewBridge;
 use athena_core::{
     ApprovalDecision, ChatItemKind, FollowUpMode, ModelRef, PermissionMode, QueuedMessage, Thread,
 };
 use athena_git::{CheckpointManager, GitWorktreeManager};
-use athena_mcp::{McpAuthConfig, McpServer};
+use athena_mcp::{
+    DelegatedTaskRequest, DelegatedTaskStatus, DelegationBackend, LocalDelegationRuntime,
+    McpAuthConfig, McpServer,
+};
 use athena_store::{
     AthenaStore, RecoveryReport, StoredApprovalRequest, StoredCheckpoint, StoredTeamworkPost,
 };
@@ -27,8 +33,10 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -46,6 +54,8 @@ pub struct DaemonConfig {
     pub bearer_token: Option<String>,
     pub max_permission_mode: PermissionMode,
     pub enable_scheduler: bool,
+    pub preview_bridge: Option<PreviewBridge>,
+    pub use_live_cli: bool,
 }
 
 impl Default for DaemonConfig {
@@ -56,7 +66,21 @@ impl Default for DaemonConfig {
             bearer_token: None,
             max_permission_mode: PermissionMode::FullAccess,
             enable_scheduler: true,
+            preview_bridge: None,
+            use_live_cli: false,
         }
+    }
+}
+
+impl DaemonConfig {
+    pub fn with_preview_bridge(mut self, preview_bridge: PreviewBridge) -> Self {
+        self.preview_bridge = Some(preview_bridge);
+        self
+    }
+
+    pub fn with_use_live_cli(mut self, use_live_cli: bool) -> Self {
+        self.use_live_cli = use_live_cli;
+        self
     }
 }
 
@@ -76,6 +100,22 @@ impl DaemonServerHandle {
 
     pub fn ws_url(&self) -> String {
         format!("ws://{}/ws", self.addr)
+    }
+
+    pub fn mcp_url(&self) -> String {
+        format!("http://{}/mcp", self.addr)
+    }
+
+    pub fn bearer_token(&self) -> Option<&str> {
+        self.daemon.config.bearer_token.as_deref()
+    }
+
+    pub fn daemon(&self) -> Arc<AthenaDaemon> {
+        Arc::new(self.daemon.clone())
+    }
+
+    pub fn store(&self) -> &AthenaStore {
+        &self.daemon.store
     }
 
     /// Gracefully stops the HTTP/WS server and optional automation scheduler loop.
@@ -100,6 +140,98 @@ impl DaemonServerHandle {
     }
 }
 
+/// Thin wrapper around [`LocalDelegationRuntime`] that broadcasts [`DaemonEvent::SubagentUpdated`]
+/// over the daemon WebSocket bus whenever delegated tasks change state.
+#[derive(Clone)]
+struct NotifyingDelegationBackend {
+    inner: LocalDelegationRuntime,
+    events_tx: broadcast::Sender<DaemonEvent>,
+}
+
+impl DelegationBackend for NotifyingDelegationBackend {
+    fn spawn_task(
+        &self,
+        req: DelegatedTaskRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<DelegatedTaskStatus>> + Send>> {
+        let inner = self.inner.clone();
+        let events_tx = self.events_tx.clone();
+        let task_id = req.task_id.clone();
+        Box::pin(async move {
+            let _ = events_tx.send(DaemonEvent::SubagentUpdated {
+                subagent_id: task_id.clone(),
+                status: "Running".into(),
+            });
+            let res = inner.spawn_task(req).await;
+            if let Ok(ref status) = res {
+                let _ = events_tx.send(DaemonEvent::SubagentUpdated {
+                    subagent_id: status.task_id.clone(),
+                    status: status.status.clone(),
+                });
+            } else {
+                let _ = events_tx.send(DaemonEvent::SubagentUpdated {
+                    subagent_id: task_id,
+                    status: "Failed".into(),
+                });
+            }
+            res
+        })
+    }
+
+    fn task_status(
+        &self,
+        task_id: String,
+    ) -> Pin<Box<dyn Future<Output = Option<DelegatedTaskStatus>> + Send>> {
+        self.inner.task_status(task_id)
+    }
+
+    fn cancel_task(
+        &self,
+        task_id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send>> {
+        let inner = self.inner.clone();
+        let events_tx = self.events_tx.clone();
+        let tid = task_id.clone();
+        Box::pin(async move {
+            let res = inner.cancel_task(task_id).await;
+            if matches!(res, Ok(true)) {
+                let _ = events_tx.send(DaemonEvent::SubagentUpdated {
+                    subagent_id: tid,
+                    status: "Cancelled".into(),
+                });
+            }
+            res
+        })
+    }
+}
+
+fn build_mcp_server(
+    store: &AthenaStore,
+    config: &DaemonConfig,
+    mcp_url: String,
+    events_tx: broadcast::Sender<DaemonEvent>,
+) -> McpServer {
+    let mcp_auth = McpAuthConfig::new(config.bearer_token.clone(), config.max_permission_mode);
+    let delegation = LocalDelegationRuntime::new(
+        store.clone(),
+        config.repo_root.clone(),
+        Some(mcp_url),
+        config.bearer_token.clone(),
+        config.use_live_cli,
+    )
+    .with_max_permission_ceiling(config.max_permission_mode);
+    let notifying = NotifyingDelegationBackend {
+        inner: delegation,
+        events_tx,
+    };
+
+    let mut mcp = McpServer::new(store.clone(), config.repo_root.clone(), mcp_auth)
+        .with_delegation(Arc::new(notifying));
+    if let Some(bridge) = config.preview_bridge.clone() {
+        mcp = mcp.with_preview_bridge(bridge);
+    }
+    mcp
+}
+
 /// Headless Athena ADE orchestration daemon supporting concurrent multi-thread turns,
 /// embedded MCP JSON-RPC 2.0, WebSocket event streaming, and a 24/7 automation scheduler.
 #[derive(Clone)]
@@ -113,6 +245,8 @@ pub struct AthenaDaemon {
     pending_approvals: Arc<Mutex<HashMap<String, String>>>,
     events_tx: broadcast::Sender<DaemonEvent>,
     bound_addr: Arc<Mutex<SocketAddr>>,
+    mcp_url: Arc<Mutex<String>>,
+    preview_http: reqwest::Client,
     host_name: String,
 }
 
@@ -124,10 +258,12 @@ impl AthenaDaemon {
             .context("recovering orphaned runtime state on daemon boot")?;
         let recovery_report_summary = format_recovery_summary(recovery_report);
 
-        let mcp_auth = McpAuthConfig::new(config.bearer_token.clone(), config.max_permission_mode);
-        let mcp = McpServer::new(store.clone(), config.repo_root.clone(), mcp_auth);
         let (events_tx, _) = broadcast::channel(1024);
+        let initial_mcp_url = format!("http://{}/mcp", config.bind_addr);
+        let mcp = build_mcp_server(&store, &config, initial_mcp_url.clone(), events_tx.clone());
         let bound_addr = Arc::new(Mutex::new(config.bind_addr));
+        let mcp_url = Arc::new(Mutex::new(initial_mcp_url));
+        let preview_http = build_preview_http_client();
         let host_name = detect_host_name();
 
         Ok(Self {
@@ -140,8 +276,15 @@ impl AthenaDaemon {
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
             bound_addr,
+            mcp_url,
+            preview_http,
             host_name,
         })
+    }
+
+    /// Returns the bound HTTP MCP endpoint URL (`http://<local_addr>/mcp`).
+    pub fn mcp_url(&self) -> String {
+        self.mcp_url.lock().expect("mcp_url mutex poisoned").clone()
     }
 
     /// Returns a live broadcast receiver for [`DaemonEvent`]s.
@@ -172,12 +315,14 @@ impl AthenaDaemon {
         })
     }
 
-    /// Builds the `axum::Router` exposing `/api/health`, `/api/snapshot`, `/api/rpc`, `/mcp`, `/ws`.
+    /// Builds the `axum::Router` exposing `/api/health`, `/api/snapshot`, `/api/rpc`,
+    /// `/api/preview/proxy`, `/mcp`, and `/ws`.
     pub fn router(&self) -> Router {
         Router::new()
             .route("/api/health", get(health_handler))
             .route("/api/snapshot", get(snapshot_handler))
             .route("/api/rpc", post(rpc_handler))
+            .route("/api/preview/proxy", get(preview_proxy_handler))
             .route("/mcp", post(mcp_handler))
             .route("/ws", get(ws_handler))
             .with_state(self.clone())
@@ -192,12 +337,24 @@ impl AthenaDaemon {
     }
 
     /// Starts the daemon on an existing [`TcpListener`] (ideal for `127.0.0.1:0` in tests).
-    pub async fn start_on_listener(self, listener: TcpListener) -> Result<DaemonServerHandle> {
+    pub async fn start_on_listener(mut self, listener: TcpListener) -> Result<DaemonServerHandle> {
         let addr = listener.local_addr().context("reading bound socket addr")?;
+        let bound_mcp_url = format!("http://{addr}/mcp");
         {
             let mut guard = self.bound_addr.lock().expect("bound_addr mutex poisoned");
             *guard = addr;
         }
+        {
+            let mut guard = self.mcp_url.lock().expect("mcp_url mutex poisoned");
+            *guard = bound_mcp_url.clone();
+        }
+        // Re-wire McpServer with the actual bound MCP URL so delegated subagents callback cleanly.
+        self.mcp = build_mcp_server(
+            &self.store,
+            &self.config,
+            bound_mcp_url,
+            self.events_tx.clone(),
+        );
 
         let app = self.router();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -434,10 +591,20 @@ impl AthenaDaemon {
             .try_capture_checkpoint(&thread_id, user_item.seq, "pre", &cwd, None)
             .await;
 
-        let mcp_url = {
-            let addr = *self.bound_addr.lock().expect("bound_addr mutex poisoned");
-            format!("http://{addr}/mcp")
-        };
+        let mcp_url = self.mcp_url();
+
+        let mut instruction_ctx =
+            OrchestrationInstructionContext::for_model(&thread.active_model, effective_mode);
+        instruction_ctx.thread_id = Some(thread_id.clone());
+        instruction_ctx.worktree_branch = thread.worktree_branch.clone();
+        instruction_ctx.has_athena_mcp = true;
+        instruction_ctx.has_browser_tools = self.config.preview_bridge.is_some();
+        instruction_ctx.has_device_tools = true;
+        instruction_ctx.is_delegated_child = false;
+        instruction_ctx.mcp_cli_fallback = Some("athena mcp-call".into());
+
+        let instruction_sections = build_orchestration_sections(&instruction_ctx);
+        let system_instructions = build_system_prompt(&instruction_ctx);
 
         let turn_req = TurnRequest {
             model: thread.active_model.clone(),
@@ -450,8 +617,16 @@ impl AthenaDaemon {
             use_live_cli,
             mcp_server_url: Some(mcp_url),
         };
+        let turn_extras = TurnExtras {
+            mcp_bearer_token: self.config.bearer_token.clone(),
+            system_instructions,
+            instruction_sections,
+            instruction_context: Some(instruction_ctx),
+            is_delegated_child: false,
+            provider_instance: None,
+        };
 
-        let mut handle = AgentRunner::start_turn_with_request(turn_req);
+        let mut handle = AgentRunner::start_turn_configured(turn_req, turn_extras);
         let (_dummy_tx, dummy_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut rx = std::mem::replace(&mut handle.rx, dummy_rx);
         let handle = Arc::new(handle);
@@ -600,6 +775,32 @@ impl AthenaDaemon {
                         let _ = daemon.events_tx.send(DaemonEvent::TurnCompleted {
                             thread_id: tid.clone(),
                             full_text,
+                        });
+                    }
+                    AgentEvent::UsageLimit { reset_at, message } => {
+                        let note = match &reset_at {
+                            Some(ts) if !ts.trim().is_empty() => {
+                                format!("Usage limit reached (resets at {ts}): {message}")
+                            }
+                            _ => format!("Usage limit reached: {message}"),
+                        };
+                        warn!("Usage limit hit on thread {tid}: {note}");
+                        let _ = daemon.store.append_chat_item(
+                            &tid,
+                            ChatItemKind::AssistantMessage {
+                                text: note.clone(),
+                                model_display: model_display.clone(),
+                                tokens: 0,
+                            },
+                        );
+                        let _ = daemon.events_tx.send(DaemonEvent::UsageLimit {
+                            thread_id: tid.clone(),
+                            reset_at,
+                            message,
+                        });
+                        let _ = daemon.events_tx.send(DaemonEvent::TurnError {
+                            thread_id: tid.clone(),
+                            error: note,
                         });
                     }
                     AgentEvent::Error(error) => {
@@ -1011,6 +1212,33 @@ async fn mcp_handler(
         StatusCode::OK
     };
     (status, Json(resp)).into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PreviewProxyQuery {
+    url: Option<String>,
+    token: Option<String>,
+}
+
+async fn preview_proxy_handler(
+    State(daemon): State<AthenaDaemon>,
+    headers: HeaderMap,
+    Query(query): Query<PreviewProxyQuery>,
+) -> Response {
+    let header_ok = daemon.verify_http_auth(&headers);
+    let query_ok = query.token.as_deref().is_some_and(|tok| {
+        let synth = format!("Bearer {tok}");
+        daemon.mcp.auth.verify_bearer(Some(&synth))
+    });
+    if !header_ok && !query_ok {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(DaemonRpcResponse::err("Unauthorized: invalid or missing bearer token")),
+        )
+            .into_response();
+    }
+    let target = query.url.as_deref().unwrap_or("");
+    proxy_loopback_preview(&daemon.preview_http, target).await
 }
 
 #[derive(Debug, Deserialize, Default)]

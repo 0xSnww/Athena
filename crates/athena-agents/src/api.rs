@@ -1,8 +1,34 @@
 use crate::AgentEvent;
+use crate::ndjson::{classify_usage_limit, classify_usage_limit_text};
 use athena_core::{ModelRef, ProviderKind};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
+
+/// Structured error returned by internal direct-API streaming so callers can distinguish
+/// usage limits and user cancellation from generic transport failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DirectApiError {
+    Cancelled,
+    UsageLimit {
+        reset_at: Option<String>,
+        message: String,
+    },
+    Other(String),
+}
+
+impl DirectApiError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Cancelled => "Turn cancelled".to_string(),
+            Self::UsageLimit { reset_at, message } => match reset_at {
+                Some(ts) => format!("{message} (resets at {ts})"),
+                None => message,
+            },
+            Self::Other(msg) => msg,
+        }
+    }
+}
 
 /// Streams responses directly from Anthropic, OpenAI, Gemini, or local Ollama HTTP APIs.
 pub struct DirectApiRunner;
@@ -26,19 +52,78 @@ impl DirectApiRunner {
         messages: &[(String, String)],
         api_key: Option<String>,
         tx: &mpsc::UnboundedSender<AgentEvent>,
-        mut cancel_rx: watch::Receiver<bool>,
+        cancel_rx: watch::Receiver<bool>,
     ) -> Result<String, String> {
-        let client = reqwest::Client::new();
-        let (req, is_ndjson_ollama) = Self::build_request(&client, model, messages, api_key)?;
+        Self::stream_conversation_with_system(model, None, messages, api_key, tx, cancel_rx).await
+    }
 
-        let resp = client
-            .execute(req)
+    /// Streams a multi-turn `(role, text)` conversation with an optional native system prompt:
+    /// - Anthropic: top-level `system`
+    /// - OpenAI / Ollama: leading `{ "role": "system", ... }` message
+    /// - Gemini: top-level `systemInstruction`
+    pub async fn stream_conversation_with_system(
+        model: &ModelRef,
+        system_prompt: Option<&str>,
+        messages: &[(String, String)],
+        api_key: Option<String>,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<String, String> {
+        Self::stream_conversation_inner(model, system_prompt, messages, api_key, tx, cancel_rx)
             .await
-            .map_err(|e| format!("HTTP send error: {e}"))?;
+            .map_err(DirectApiError::into_message)
+    }
+
+    pub(crate) async fn stream_conversation_inner(
+        model: &ModelRef,
+        system_prompt: Option<&str>,
+        messages: &[(String, String)],
+        api_key: Option<String>,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Result<String, DirectApiError> {
+        if *cancel_rx.borrow() {
+            return Err(DirectApiError::Cancelled);
+        }
+
+        let client = reqwest::Client::new();
+        let (req, is_ndjson_ollama) =
+            Self::build_request_with_system(&client, model, system_prompt, messages, api_key)
+                .map_err(DirectApiError::Other)?;
+
+        let send_fut = client.execute(req);
+        tokio::pin!(send_fut);
+        let resp = loop {
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        return Err(DirectApiError::Cancelled);
+                    }
+                }
+                res = &mut send_fut => {
+                    break res.map_err(|e| DirectApiError::Other(format!("HTTP send error: {e}")))?;
+                }
+            }
+        };
+
         if !resp.status().is_success() {
             let status = resp.status();
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             let body = resp.text().await.unwrap_or_default();
-            return Err(format!("API error {status}: {body}"));
+            if let Some((reset_at, message)) =
+                classify_usage_limit_text(Some(status.as_u16()), retry_after.as_deref(), &body)
+            {
+                let _ = tx.send(AgentEvent::UsageLimit {
+                    reset_at: reset_at.clone(),
+                    message: message.clone(),
+                });
+                return Err(DirectApiError::UsageLimit { reset_at, message });
+            }
+            return Err(DirectApiError::Other(format!("API error {status}: {body}")));
         }
 
         let mut stream = resp.bytes_stream();
@@ -49,12 +134,13 @@ impl DirectApiRunner {
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
-                        return Err("Turn cancelled".into());
+                        return Err(DirectApiError::Cancelled);
                     }
                 }
                 chunk_opt = stream.next() => {
                     let Some(chunk_res) = chunk_opt else { break; };
-                    let bytes = chunk_res.map_err(|e| format!("Stream read error: {e}"))?;
+                    let bytes = chunk_res
+                        .map_err(|e| DirectApiError::Other(format!("Stream read error: {e}")))?;
                     buf.push_str(&String::from_utf8_lossy(&bytes));
 
                     while let Some(pos) = buf.find('\n') {
@@ -74,9 +160,23 @@ impl DirectApiRunner {
                         if payload == "[DONE]" {
                             break;
                         }
-                        if let Some(delta) = parse_sse_payload_text(model.provider, payload) {
-                            full.push_str(&delta);
-                            let _ = tx.send(AgentEvent::TextDelta(delta));
+                        if let Some(ev) = parse_sse_payload_event(model.provider, payload) {
+                            match ev {
+                                AgentEvent::TextDelta(delta) => {
+                                    full.push_str(&delta);
+                                    let _ = tx.send(AgentEvent::TextDelta(delta));
+                                }
+                                AgentEvent::UsageLimit { reset_at, message } => {
+                                    let _ = tx.send(AgentEvent::UsageLimit {
+                                        reset_at: reset_at.clone(),
+                                        message: message.clone(),
+                                    });
+                                    return Err(DirectApiError::UsageLimit { reset_at, message });
+                                }
+                                other => {
+                                    let _ = tx.send(other);
+                                }
+                            }
                         }
                     }
                 }
@@ -93,7 +193,23 @@ impl DirectApiRunner {
         messages: &[(String, String)],
         api_key: Option<String>,
     ) -> Result<(reqwest::Request, bool), String> {
-        let body = build_provider_request_body(model.provider, &model.model_id, messages)?;
+        Self::build_request_with_system(client, model, None, messages, api_key)
+    }
+
+    /// Builds the HTTP request for a direct API provider with an optional native system prompt.
+    pub fn build_request_with_system(
+        client: &reqwest::Client,
+        model: &ModelRef,
+        system_prompt: Option<&str>,
+        messages: &[(String, String)],
+        api_key: Option<String>,
+    ) -> Result<(reqwest::Request, bool), String> {
+        let body = build_provider_request_body_with_system(
+            model.provider,
+            &model.model_id,
+            system_prompt,
+            messages,
+        )?;
 
         let (builder, is_ndjson_ollama) = match model.provider {
             ProviderKind::AnthropicApi => {
@@ -144,6 +260,25 @@ pub fn gemini_stream_url(model_id: &str) -> String {
     format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{model_id}:streamGenerateContent?alt=sse"
     )
+}
+
+/// Serializes multi-turn `(role, text)` messages plus an optional native system prompt
+/// into the provider's native JSON request body.
+pub fn build_provider_request_body_with_system(
+    provider: ProviderKind,
+    model_id: &str,
+    system_prompt: Option<&str>,
+    messages: &[(String, String)],
+) -> Result<Value, String> {
+    if let Some(sys) = system_prompt
+        && !sys.trim().is_empty()
+    {
+        let mut combined = Vec::with_capacity(messages.len() + 1);
+        combined.push(("system".to_string(), sys.to_string()));
+        combined.extend(messages.iter().cloned());
+        return build_provider_request_body(provider, model_id, &combined);
+    }
+    build_provider_request_body(provider, model_id, messages)
 }
 
 /// Serializes multi-turn `(role, text)` messages into the provider's native JSON request body.
@@ -260,8 +395,21 @@ pub fn build_provider_request_body(
     }
 }
 
+/// Parses one SSE/NDJSON payload into either a `TextDelta` or a classified `UsageLimit` event.
+pub fn parse_sse_payload_event(provider: ProviderKind, json_str: &str) -> Option<AgentEvent> {
+    let v: Value = serde_json::from_str(json_str).ok()?;
+    if let Some((reset_at, message)) = classify_usage_limit(&v) {
+        return Some(AgentEvent::UsageLimit { reset_at, message });
+    }
+    parse_sse_value_text(provider, &v).map(AgentEvent::TextDelta)
+}
+
 pub fn parse_sse_payload_text(provider: ProviderKind, json_str: &str) -> Option<String> {
     let v: Value = serde_json::from_str(json_str).ok()?;
+    parse_sse_value_text(provider, &v)
+}
+
+fn parse_sse_value_text(provider: ProviderKind, v: &Value) -> Option<String> {
     match provider {
         ProviderKind::AnthropicApi => {
             if v.get("type").and_then(|t| t.as_str()) == Some("content_block_delta") {
@@ -330,6 +478,24 @@ mod tests {
     }
 
     #[test]
+    fn classifies_sse_rate_limit_errors_into_usage_limit_events() {
+        let anth_rl = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Anthropic rate limit exceeded","retry_after":20}}"#;
+        assert!(matches!(
+            parse_sse_payload_event(ProviderKind::AnthropicApi, anth_rl),
+            Some(AgentEvent::UsageLimit {
+                reset_at: Some(ts),
+                message,
+            }) if ts == "20s" && message.contains("Anthropic rate limit")
+        ));
+
+        let gem_rl = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded"}}"#;
+        assert!(matches!(
+            parse_sse_payload_event(ProviderKind::GeminiApi, gem_rl),
+            Some(AgentEvent::UsageLimit { message, .. }) if message == "Quota exceeded"
+        ));
+    }
+
+    #[test]
     fn gemini_api_key_sent_via_header_not_url() {
         let client = reqwest::Client::new();
         let model = ModelRef::new(
@@ -366,17 +532,17 @@ mod tests {
     }
 
     #[test]
-    fn builds_multi_turn_bodies_for_all_direct_providers() {
+    fn builds_multi_turn_bodies_for_all_direct_providers_with_native_system_prompt() {
         let msgs = vec![
-            ("system".to_string(), "Be concise.".to_string()),
             ("user".to_string(), "First question".to_string()),
             ("assistant".to_string(), "First answer".to_string()),
             ("user".to_string(), "Second question".to_string()),
         ];
 
-        let anth = build_provider_request_body(
+        let anth = build_provider_request_body_with_system(
             ProviderKind::AnthropicApi,
             "claude-sonnet-4-5-api",
+            Some("Be concise."),
             &msgs,
         )
         .unwrap();
@@ -384,12 +550,25 @@ mod tests {
         assert_eq!(anth["system"], "Be concise.");
         assert_eq!(anth["messages"].as_array().unwrap().len(), 3);
 
-        let oai = build_provider_request_body(ProviderKind::OpenAiApi, "gpt-5", &msgs).unwrap();
+        let oai = build_provider_request_body_with_system(
+            ProviderKind::OpenAiApi,
+            "gpt-5",
+            Some("Be concise."),
+            &msgs,
+        )
+        .unwrap();
         assert_eq!(oai["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(oai["messages"][0]["role"], "system");
+        assert_eq!(oai["messages"][0]["content"], "Be concise.");
         assert_eq!(oai["messages"][2]["role"], "assistant");
 
-        let gem =
-            build_provider_request_body(ProviderKind::GeminiApi, "gemini-2.5-pro", &msgs).unwrap();
+        let gem = build_provider_request_body_with_system(
+            ProviderKind::GeminiApi,
+            "gemini-2.5-pro",
+            Some("Be concise."),
+            &msgs,
+        )
+        .unwrap();
         assert_eq!(
             gem["systemInstruction"]["parts"][0]["text"],
             "Be concise."
@@ -397,8 +576,14 @@ mod tests {
         assert_eq!(gem["contents"].as_array().unwrap().len(), 3);
         assert_eq!(gem["contents"][1]["role"], "model");
 
-        let oll =
-            build_provider_request_body(ProviderKind::Ollama, "qwen2.5-coder:32b", &msgs).unwrap();
+        let oll = build_provider_request_body_with_system(
+            ProviderKind::Ollama,
+            "qwen2.5-coder:32b",
+            Some("Be concise."),
+            &msgs,
+        )
+        .unwrap();
         assert_eq!(oll["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(oll["messages"][0]["role"], "system");
     }
 }

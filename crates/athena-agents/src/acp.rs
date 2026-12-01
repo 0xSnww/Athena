@@ -1,4 +1,6 @@
-use crate::AgentEvent;
+use crate::instructions::{OrchestrationInstructionContext, wrap_acp_prompt_with_instructions};
+use crate::ndjson::classify_usage_limit;
+use crate::{AgentEvent, ProviderInstanceConfig};
 use athena_core::{ApprovalDecision, PermissionMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,6 +20,12 @@ pub struct AcpTurnOptions {
     pub session_id: Option<String>,
     pub permission_mode: PermissionMode,
     pub mcp_server_url: Option<String>,
+    #[serde(default)]
+    pub mcp_bearer_token: Option<String>,
+    #[serde(default)]
+    pub instruction_context: Option<OrchestrationInstructionContext>,
+    #[serde(default)]
+    pub provider_instance: Option<ProviderInstanceConfig>,
 }
 
 impl AcpTurnOptions {
@@ -36,6 +44,9 @@ impl AcpTurnOptions {
             session_id,
             permission_mode,
             mcp_server_url,
+            mcp_bearer_token: None,
+            instruction_context: None,
+            provider_instance: None,
         }
     }
 }
@@ -183,28 +194,77 @@ where
         Err(format!("ACP stream closed while awaiting response {expected_id}"))
     }
 
+    async fn wait_for_response_cancellable(
+        &mut self,
+        expected_id: u64,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<Value, String> {
+        if *cancel_rx.borrow() {
+            return Err("Turn cancelled by user".into());
+        }
+        loop {
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        return Err("Turn cancelled by user".into());
+                    }
+                }
+                msg_res = self.read_message() => {
+                    let Some(msg) = msg_res? else {
+                        return Err(format!("ACP stream closed while awaiting response {expected_id}"));
+                    };
+                    if msg.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
+                        if let Some(err) = msg.get("error") {
+                            let message = err
+                                .get("message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("ACP JSON-RPC error");
+                            return Err(message.to_string());
+                        }
+                        return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                }
+            }
+        }
+    }
+
     /// Performs the ACP `initialize` handshake.
     pub async fn initialize(&mut self) -> Result<Value, String> {
-        let id = self
-            .send_request(
-                "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientCapabilities": {
-                        "fs": {
-                            "readTextFile": true,
-                            "writeTextFile": true
-                        },
-                        "terminal": true
-                    },
-                    "clientInfo": {
-                        "name": "athena-ade",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                }),
-            )
-            .await?;
+        let id = self.send_initialize_request().await?;
         self.wait_for_response(id).await
+    }
+
+    /// Performs a cancellable ACP `initialize` handshake (for early-stop gating before turn start).
+    pub async fn initialize_cancellable(
+        &mut self,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<Value, String> {
+        if *cancel_rx.borrow() {
+            return Err("Turn cancelled by user".into());
+        }
+        let id = self.send_initialize_request().await?;
+        self.wait_for_response_cancellable(id, cancel_rx).await
+    }
+
+    async fn send_initialize_request(&mut self) -> Result<u64, String> {
+        self.send_request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": {
+                        "readTextFile": true,
+                        "writeTextFile": true
+                    },
+                    "terminal": true
+                },
+                "clientInfo": {
+                    "name": "athena-ade",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        )
+        .await
     }
 
     /// Creates a new ACP session (`session/new`) in `cwd`.
@@ -215,12 +275,68 @@ where
         permission_mode: PermissionMode,
         mcp_server_url: Option<&str>,
     ) -> Result<String, String> {
+        let id = self
+            .send_session_new_request(cwd, model_id, permission_mode, mcp_server_url, None)
+            .await?;
+        let result = self.wait_for_response(id).await?;
+        extract_session_id(&result)
+    }
+
+    /// Creates a new ACP session (`session/new`) with optional MCP bearer token and early-cancel support.
+    pub async fn session_new_configured(
+        &mut self,
+        cwd: &Path,
+        model_id: Option<&str>,
+        permission_mode: PermissionMode,
+        mcp_server_url: Option<&str>,
+        mcp_bearer_token: Option<&str>,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<String, String> {
+        if *cancel_rx.borrow() {
+            return Err("Turn cancelled by user".into());
+        }
+        let id = self
+            .send_session_new_request(
+                cwd,
+                model_id,
+                permission_mode,
+                mcp_server_url,
+                mcp_bearer_token,
+            )
+            .await?;
+        let result = self.wait_for_response_cancellable(id, cancel_rx).await?;
+        extract_session_id(&result)
+    }
+
+    async fn send_session_new_request(
+        &mut self,
+        cwd: &Path,
+        model_id: Option<&str>,
+        permission_mode: PermissionMode,
+        mcp_server_url: Option<&str>,
+        mcp_bearer_token: Option<&str>,
+    ) -> Result<u64, String> {
         let mcp_servers = match mcp_server_url {
-            Some(url) if !url.trim().is_empty() => json!([{
-                "name": "athena",
-                "type": "http",
-                "url": url,
-            }]),
+            Some(url) if !url.trim().is_empty() => {
+                let mut entry = json!({
+                    "name": "athena",
+                    "type": "http",
+                    "url": url,
+                });
+                if let Some(token) = mcp_bearer_token
+                    && !token.trim().is_empty()
+                    && let Some(obj) = entry.as_object_mut()
+                {
+                    obj.insert(
+                        "headers".to_string(),
+                        json!([{
+                            "name": "Authorization",
+                            "value": format!("Bearer {}", token.trim())
+                        }]),
+                    );
+                }
+                json!([entry])
+            }
             _ => json!([]),
         };
 
@@ -236,14 +352,7 @@ where
             obj.insert("model".to_string(), Value::String(model.to_string()));
         }
 
-        let id = self.send_request("session/new", params).await?;
-        let result = self.wait_for_response(id).await?;
-        result
-            .get("sessionId")
-            .or_else(|| result.get("session_id"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| "ACP session/new response missing sessionId".to_string())
+        self.send_request("session/new", params).await
     }
 
     /// Sends a `session/cancel` notification for an active session.
@@ -270,6 +379,10 @@ where
         cancel_rx: &mut watch::Receiver<bool>,
         approval_rx: &mut mpsc::UnboundedReceiver<(String, ApprovalDecision)>,
     ) -> Result<String, String> {
+        if *cancel_rx.borrow() {
+            return Err("Turn cancelled by user".into());
+        }
+
         let prompt_req_id = self
             .send_request(
                 "session/prompt",
@@ -279,6 +392,7 @@ where
                 }),
             )
             .await?;
+        let turn_started = true;
 
         let mut collected = String::new();
         let mut pending_permissions: HashMap<String, PendingPermission> = HashMap::new();
@@ -288,7 +402,9 @@ where
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
-                        let _ = self.session_cancel(session_id).await;
+                        if turn_started {
+                            let _ = self.session_cancel(session_id).await;
+                        }
                         return Err("Turn cancelled by user".into());
                     }
                 }
@@ -323,6 +439,13 @@ where
                         && (msg.get("result").is_some() || msg.get("error").is_some())
                     {
                         if let Some(err) = msg.get("error") {
+                            if let Some((reset_at, message)) = classify_usage_limit(&msg) {
+                                let _ = tx.send(AgentEvent::UsageLimit {
+                                    reset_at,
+                                    message: message.clone(),
+                                });
+                                return Err(message);
+                            }
                             let message = err
                                 .get("message")
                                 .and_then(|m| m.as_str())
@@ -435,25 +558,84 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    run_acp_exchange_configured(
+        reader,
+        writer,
+        cwd,
+        model_id,
+        existing_session_id,
+        permission_mode,
+        mcp_server_url,
+        None,
+        None,
+        prompt,
+        tx,
+        steer_rx,
+        cancel_rx,
+        approval_rx,
+    )
+    .await
+}
+
+/// Runs a complete ACP exchange with optional MCP bearer auth, first-prompt orchestration
+/// instruction wrapping, and early-stop cancellation gating before `session/prompt`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_acp_exchange_configured<R, W>(
+    reader: R,
+    writer: W,
+    cwd: &Path,
+    model_id: Option<&str>,
+    existing_session_id: Option<&str>,
+    permission_mode: PermissionMode,
+    mcp_server_url: Option<&str>,
+    mcp_bearer_token: Option<&str>,
+    instruction_context: Option<&OrchestrationInstructionContext>,
+    prompt: &str,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    steer_rx: &mut mpsc::UnboundedReceiver<String>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    approval_rx: &mut mpsc::UnboundedReceiver<(String, ApprovalDecision)>,
+) -> Result<String, String>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    if *cancel_rx.borrow() {
+        return Err("Turn cancelled by user".into());
+    }
+
     let mut client = AcpClient::new(reader, writer);
-    let _init = client.initialize().await?;
+    let _init = client.initialize_cancellable(cancel_rx).await?;
     let _ = tx.send(AgentEvent::PermissionModeApplied(permission_mode));
 
+    let is_first_prompt = existing_session_id.is_none_or(|sid| sid.trim().is_empty());
     let session_id = match existing_session_id {
         Some(sid) if !sid.trim().is_empty() => sid.to_string(),
         _ => {
             let sid = client
-                .session_new(cwd, model_id, permission_mode, mcp_server_url)
+                .session_new_configured(
+                    cwd,
+                    model_id,
+                    permission_mode,
+                    mcp_server_url,
+                    mcp_bearer_token,
+                    cancel_rx,
+                )
                 .await?;
             let _ = tx.send(AgentEvent::ConversationId(sid.clone()));
             sid
         }
     };
 
+    let effective_prompt = match (is_first_prompt, instruction_context) {
+        (true, Some(ctx)) => wrap_acp_prompt_with_instructions(prompt, ctx),
+        _ => prompt.to_string(),
+    };
+
     client
         .prompt_turn(
             &session_id,
-            prompt,
+            &effective_prompt,
             permission_mode,
             tx,
             steer_rx,
@@ -472,20 +654,33 @@ pub async fn run_acp_turn(
     cancel_rx: &mut watch::Receiver<bool>,
     approval_rx: &mut mpsc::UnboundedReceiver<(String, ApprovalDecision)>,
 ) -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new(&opts.program);
+    if *cancel_rx.borrow() {
+        return Err("Turn cancelled by user".into());
+    }
+
+    let program = opts
+        .provider_instance
+        .as_ref()
+        .map(|inst| inst.resolve_binary(&opts.program))
+        .unwrap_or(opts.program.as_str());
+
+    let mut cmd = tokio::process::Command::new(program);
     cmd.args(&opts.args)
         .current_dir(&opts.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(ref inst) = opts.provider_instance {
+        inst.apply_to_tokio_command(&mut cmd);
+    }
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to spawn ACP agent `{}`: {e}", opts.program))?;
+        .map_err(|e| format!("Failed to spawn ACP agent `{program}`: {e}"))?;
     let stdin = child.stdin.take().ok_or("ACP child missing stdin")?;
     let stdout = child.stdout.take().ok_or("ACP child missing stdout")?;
 
-    let result = run_acp_exchange(
+    let result = run_acp_exchange_configured(
         stdout,
         stdin,
         &opts.cwd,
@@ -493,6 +688,8 @@ pub async fn run_acp_turn(
         opts.session_id.as_deref(),
         opts.permission_mode,
         opts.mcp_server_url.as_deref(),
+        opts.mcp_bearer_token.as_deref(),
+        opts.instruction_context.as_ref(),
         prompt,
         tx,
         steer_rx,
@@ -506,6 +703,15 @@ pub async fn run_acp_turn(
     }
     let _ = child.wait().await;
     result
+}
+
+fn extract_session_id(result: &Value) -> Result<String, String> {
+    result
+        .get("sessionId")
+        .or_else(|| result.get("session_id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "ACP session/new response missing sessionId".to_string())
 }
 
 /// Parses an ACP `session/update` params object into `AgentEvent`s.
@@ -569,7 +775,11 @@ pub fn parse_acp_update(params: &Value) -> Vec<AgentEvent> {
                 .unwrap_or_else(|| status.to_string());
             events.push(AgentEvent::ToolNotice(format!("{title} [{status}]: {detail}")));
         }
-        _ => {}
+        _ => {
+            if let Some((reset_at, message)) = classify_usage_limit(update) {
+                events.push(AgentEvent::UsageLimit { reset_at, message });
+            }
+        }
     }
 
     events
