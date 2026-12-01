@@ -1,22 +1,31 @@
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow, bail};
 use athena_agents::CliDetector;
+use athena_automation::{AutomationAction, TriggerKind};
 use athena_browser::DeviceEmulatorManager;
+use athena_core::{
+    ChatItemKind, ModelRef, PermissionMode, Project, Thread, default_username,
+};
+use athena_daemon::{AthenaDaemon, DaemonConfig, DaemonEvent};
 use athena_env::{
     Environment, EnvironmentHealth, EnvironmentKind, LoadBalancePolicy, LoadBalancer,
     TaskRequirements, discover_tailscale_nodes, load_user_ssh_hosts, ssh_entry_to_environment,
     tailscale_node_to_environment,
 };
 use athena_git::GitWorktreeManager;
+use athena_mcp::{McpAuthConfig, McpServer};
 use athena_store::AthenaStore;
 use athena_tui::AthenaTuiApp;
 use clap::{Parser, Subcommand};
+use serde_json::json;
+use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
     name = "athena",
     version,
-    about = "Athena ADE — Terminal-only mode & orchestration CLI"
+    about = "Athena ADE — Terminal-only mode, headless daemon, MCP & orchestration CLI"
 )]
 struct Cli {
     /// Optional path to SQLite database (defaults to ~/.local/share/athena/athena.db)
@@ -49,6 +58,90 @@ enum Commands {
     Swarm,
     /// List configured automations and cron schedules
     Automations,
+    /// Start the headless AthenaDaemon (HTTP + WebSocket RPC + embedded /mcp + 24/7 scheduler)
+    Daemon {
+        /// Socket address to bind the HTTP/WS/MCP server on
+        #[arg(long, default_value = "127.0.0.1:7337")]
+        bind: SocketAddr,
+        /// Optional bearer token protecting /api/snapshot, /api/rpc, /mcp, and /ws
+        #[arg(long)]
+        token: Option<String>,
+        /// Repository root path for worktrees, checkpoints, and MCP tools
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Run the built-in Athena MCP JSON-RPC 2.0 server over stdin/stdout
+    Mcp {
+        /// Repository root path for worktrees and MCP tools
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Manage and interact with Athena conversation threads
+    Thread {
+        #[command(subcommand)]
+        action: ThreadAction,
+    },
+    /// List hidden Git ref checkpoints stored for a thread
+    Checkpoints {
+        /// Thread ID whose checkpoints should be listed
+        thread_id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ThreadAction {
+    /// List threads across projects
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a new thread (optionally inside a fresh Git worktree)
+    Start {
+        /// Human-readable thread title
+        title: String,
+        /// Create an isolated `.athena-worktrees/<slug>` Git worktree
+        #[arg(long)]
+        worktree: bool,
+        /// Base branch or commit ref when creating a worktree
+        #[arg(long)]
+        base: Option<String>,
+        /// Model ID or display name from the catalog
+        #[arg(long)]
+        model: Option<String>,
+        /// Permission mode (Supervised, Auto-accept edits, Auto, Full access)
+        #[arg(long)]
+        permission: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a prompt to a thread (use --wait to run synchronously and stream the response)
+    Send {
+        /// Target thread ID
+        thread_id: String,
+        /// Prompt text to dispatch
+        prompt: String,
+        /// Dispatch to live CLI harness / direct API instead of deterministic fallback
+        #[arg(long)]
+        live: bool,
+        /// Wait for turn completion and print the full response
+        #[arg(long)]
+        wait: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show thread metadata, timeline items, and checkpoints
+    Show {
+        /// Target thread ID
+        thread_id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn default_db_path() -> PathBuf {
@@ -56,6 +149,10 @@ fn default_db_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("athena")
         .join("athena.db")
+}
+
+fn resolve_repo_path(repo: Option<PathBuf>) -> PathBuf {
+    repo.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
 fn open_seeded_store(db_override: Option<PathBuf>) -> Result<AthenaStore> {
@@ -69,7 +166,195 @@ fn open_seeded_store(db_override: Option<PathBuf>) -> Result<AthenaStore> {
     Ok(store)
 }
 
-fn main() -> Result<()> {
+fn resolve_model_ref(spec: Option<&str>) -> ModelRef {
+    let catalog = ModelRef::default_catalog();
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return catalog.into_iter().next().expect("catalog not empty");
+    };
+    let lower = raw.to_ascii_lowercase();
+    if let Some(found) = catalog.iter().find(|m| {
+        m.model_id.eq_ignore_ascii_case(raw) || m.display_name.eq_ignore_ascii_case(raw)
+    }) {
+        return found.clone();
+    }
+    if let Some(found) = catalog.iter().find(|m| {
+        m.model_id.to_ascii_lowercase().contains(&lower)
+            || m.display_name.to_ascii_lowercase().contains(&lower)
+    }) {
+        return found.clone();
+    }
+    let mut fallback = catalog.into_iter().next().expect("catalog not empty");
+    fallback.model_id = raw.to_string();
+    fallback.display_name = raw.to_string();
+    fallback
+}
+
+fn start_thread_in_store(
+    store: &AthenaStore,
+    repo_root: &PathBuf,
+    title: String,
+    worktree: bool,
+    base: Option<String>,
+    model: Option<String>,
+    permission: Option<String>,
+) -> Result<Thread> {
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        bail!("Thread title cannot be empty");
+    }
+
+    let project = match store.list_projects()?.into_iter().next() {
+        Some(p) => p,
+        None => {
+            let p = Project::new(
+                "Workspace",
+                repo_root.to_string_lossy().to_string(),
+                "main",
+            );
+            store.upsert_project(&p)?;
+            p
+        }
+    };
+
+    let model_ref = resolve_model_ref(model.as_deref());
+    let mut thread = Thread::new(project.id, title.clone(), model_ref, "env-local");
+    if let Some(perm) = permission {
+        thread.permission_mode = PermissionMode::from_label(&perm);
+    }
+
+    if worktree {
+        let wt = GitWorktreeManager::create_chat_worktree(repo_root, &title, base.as_deref())
+            .context("creating isolated git worktree for thread")?;
+        thread.worktree_path = Some(wt.path);
+        thread.worktree_branch = wt.branch;
+    }
+
+    store.upsert_thread(&thread)?;
+    Ok(thread)
+}
+
+async fn run_thread_send(
+    store: AthenaStore,
+    repo_root: PathBuf,
+    thread_id: String,
+    prompt: String,
+    live: bool,
+    wait: bool,
+    json_out: bool,
+) -> Result<()> {
+    if store.get_thread(&thread_id)?.is_none() {
+        bail!("Thread not found: {thread_id}");
+    }
+
+    if !wait {
+        let mcp = McpServer::new(store, repo_root, McpAuthConfig::default());
+        let resp = mcp
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_thread_send",
+                    "arguments": {
+                        "thread_id": thread_id,
+                        "prompt": prompt,
+                        "mode": "queue"
+                    }
+                }
+            }))
+            .await;
+        let is_err = resp["result"]["isError"].as_bool().unwrap_or(true);
+        if is_err {
+            let msg = resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("Failed to queue prompt");
+            bail!("{msg}");
+        }
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "thread_id": thread_id,
+                    "status": "queued",
+                    "prompt": prompt,
+                }))?
+            );
+        } else {
+            println!(
+                "Queued prompt for thread {thread_id} (use --wait to run synchronously and stream the reply)."
+            );
+        }
+        return Ok(());
+    }
+
+    let config = DaemonConfig {
+        repo_root,
+        enable_scheduler: false,
+        ..DaemonConfig::default()
+    };
+    let daemon = AthenaDaemon::new(store, config)?;
+    let mut rx = daemon.subscribe_events();
+    daemon
+        .send_turn(thread_id.clone(), prompt, None, live)
+        .await?;
+
+    let mut last_checkpoint: Option<String> = None;
+    let final_text = loop {
+        match rx.recv().await {
+            Ok(DaemonEvent::TextDelta {
+                thread_id: tid,
+                delta,
+            }) if tid == thread_id => {
+                if !json_out {
+                    print!("{delta}");
+                    let _ = std::io::stdout().flush();
+                }
+            }
+            Ok(DaemonEvent::CheckpointCaptured {
+                thread_id: tid,
+                git_ref,
+                ..
+            }) if tid == thread_id => {
+                last_checkpoint = Some(git_ref);
+            }
+            Ok(DaemonEvent::TurnCompleted {
+                thread_id: tid,
+                full_text,
+            }) if tid == thread_id => {
+                break full_text;
+            }
+            Ok(DaemonEvent::TurnError {
+                thread_id: tid,
+                error,
+            }) if tid == thread_id => {
+                return Err(anyhow!("Turn failed: {error}"));
+            }
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                bail!("Daemon event stream closed before turn completed");
+            }
+        }
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "thread_id": thread_id,
+                "status": "completed",
+                "text": final_text,
+                "checkpoint_ref": last_checkpoint,
+            }))?
+        );
+    } else {
+        println!();
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
     let store = open_seeded_store(cli.db)?;
 
@@ -167,7 +452,7 @@ fn main() -> Result<()> {
                     }
                 }
                 if let Ok(nodes) = discover_tailscale_nodes() {
-                    let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
+                    let user = default_username();
                     for n in nodes {
                         let e = tailscale_node_to_environment(&n, &user);
                         if !envs.iter().any(|x| x.host == e.host) {
@@ -205,7 +490,10 @@ fn main() -> Result<()> {
             let devices = DeviceEmulatorManager::list_all();
             println!("=== Emulators & Simulators ({}) ===", devices.len());
             for d in devices.iter().take(25) {
-                println!("  • [{:?}] {} ({}) — {}", d.platform, d.name, d.runtime, d.state);
+                println!(
+                    "  • [{:?}] {} ({}) — {}",
+                    d.platform, d.name, d.runtime, d.state
+                );
             }
         }
         Commands::Swarm => {
@@ -232,17 +520,391 @@ fn main() -> Result<()> {
             let autos = store.list_automations()?;
             println!("=== Automations ({}) ===", autos.len());
             for a in autos {
+                let trigger = TriggerKind::from_parts(&a.trigger_kind, &a.schedule_expr);
+                let action = AutomationAction::from_parts(&a.action_kind, &a.action_payload);
                 println!(
-                    "  • [{}] {} ({} `{}`) -> {}",
+                    "  • [{}] {} ({:?}) -> {:?}",
                     if a.enabled { "ON" } else { "OFF" },
                     a.name,
-                    a.trigger_kind,
-                    a.schedule_expr,
-                    a.action_payload
+                    trigger,
+                    action
                 );
+            }
+        }
+        Commands::Daemon { bind, token, repo } => {
+            let repo_root = resolve_repo_path(repo);
+            let auth_enabled = token.as_deref().is_some_and(|t| !t.is_empty());
+            let config = DaemonConfig {
+                bind_addr: bind,
+                repo_root: repo_root.clone(),
+                bearer_token: token,
+                max_permission_mode: PermissionMode::FullAccess,
+                enable_scheduler: true,
+            };
+            let daemon = AthenaDaemon::new(store, config)?;
+            let recovery = daemon.recovery_report_summary.clone();
+            let handle = daemon.start().await?;
+
+            println!("=== Athena ADE Headless Daemon ===");
+            println!("  Listening : {}", handle.base_url());
+            println!("  WebSocket : {}", handle.ws_url());
+            println!("  MCP JSON  : {}/mcp", handle.base_url());
+            println!("  Repo Root : {}", repo_root.display());
+            println!(
+                "  Auth      : {}",
+                if auth_enabled {
+                    "Bearer token enabled"
+                } else {
+                    "Open (localhost)"
+                }
+            );
+            println!("  Scheduler : 24/7 AutomationScheduler enabled (30s tick)");
+            println!("  Recovery  : {recovery}");
+            println!("Press Ctrl+C to stop.");
+
+            handle.wait_until_ctrl_c().await?;
+        }
+        Commands::Mcp { repo } => {
+            let repo_root = resolve_repo_path(repo);
+            let server = McpServer::new(store, repo_root, McpAuthConfig::default());
+            server.serve_stdio().await?;
+        }
+        Commands::Thread { action } => match action {
+            ThreadAction::List { json: json_out } => {
+                let threads = store.list_threads(None)?;
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&threads)?);
+                } else {
+                    println!("=== Threads ({}) ===", threads.len());
+                    for t in &threads {
+                        println!(
+                            "  • {}  [{}] {} · {} · perm={} · branch={}",
+                            t.id,
+                            t.status.label(),
+                            t.title,
+                            t.active_model.display_name,
+                            t.permission_mode.short_label(),
+                            t.worktree_branch.as_deref().unwrap_or("main")
+                        );
+                    }
+                }
+            }
+            ThreadAction::Start {
+                title,
+                worktree,
+                base,
+                model,
+                permission,
+                json: json_out,
+            } => {
+                let repo_root = resolve_repo_path(None);
+                let thread = start_thread_in_store(
+                    &store,
+                    &repo_root,
+                    title,
+                    worktree,
+                    base,
+                    model,
+                    permission,
+                )?;
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&thread)?);
+                } else {
+                    println!("Created thread {}", thread.id);
+                    println!("  Title      : {}", thread.title);
+                    println!("  Model      : {}", thread.active_model.display_name);
+                    println!("  Permission : {}", thread.permission_mode.label());
+                    if let Some(ref br) = thread.worktree_branch {
+                        println!(
+                            "  Worktree   : {} ({})",
+                            br,
+                            thread.worktree_path.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+            }
+            ThreadAction::Send {
+                thread_id,
+                prompt,
+                live,
+                wait,
+                json: json_out,
+            } => {
+                let repo_root = resolve_repo_path(None);
+                run_thread_send(store, repo_root, thread_id, prompt, live, wait, json_out).await?;
+            }
+            ThreadAction::Show {
+                thread_id,
+                json: json_out,
+            } => {
+                let thread = store
+                    .get_thread(&thread_id)?
+                    .ok_or_else(|| anyhow!("Thread not found: {thread_id}"))?;
+                let items = store.list_chat_items(&thread_id)?;
+                let checkpoints = store.list_checkpoints(&thread_id)?;
+
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "thread": thread,
+                            "items": items,
+                            "checkpoints": checkpoints,
+                        }))?
+                    );
+                } else {
+                    println!("=== Thread {} ===", thread.id);
+                    println!("  Title      : {}", thread.title);
+                    println!("  Status     : {}", thread.status.label());
+                    println!("  Model      : {}", thread.active_model.display_name);
+                    println!("  Permission : {}", thread.permission_mode.label());
+                    println!(
+                        "  Branch     : {}",
+                        thread.worktree_branch.as_deref().unwrap_or("main")
+                    );
+                    println!("\nTimeline ({} items):", items.len());
+                    for item in &items {
+                        let summary = format_chat_item_summary(&item.kind);
+                        println!("  #{:<3} {summary}", item.seq);
+                    }
+                    if !checkpoints.is_empty() {
+                        println!("\nCheckpoints ({}):", checkpoints.len());
+                        for cp in &checkpoints {
+                            println!(
+                                "  • turn #{}  {}  ({} files, rolled_back={})",
+                                cp.turn_seq,
+                                cp.git_ref,
+                                cp.files_changed.len(),
+                                cp.rolled_back
+                            );
+                        }
+                    }
+                }
+            }
+        },
+        Commands::Checkpoints {
+            thread_id,
+            json: json_out,
+        } => {
+            let checkpoints = store.list_checkpoints(&thread_id)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "thread_id": thread_id,
+                        "count": checkpoints.len(),
+                        "checkpoints": checkpoints,
+                    }))?
+                );
+            } else {
+                println!(
+                    "=== Hidden Git Checkpoints for {} ({}) ===",
+                    thread_id,
+                    checkpoints.len()
+                );
+                if checkpoints.is_empty() {
+                    println!("  (no checkpoints recorded yet)");
+                }
+                for cp in &checkpoints {
+                    let files = if cp.files_changed.is_empty() {
+                        "clean".to_string()
+                    } else {
+                        cp.files_changed.join(", ")
+                    };
+                    println!(
+                        "  • turn #{:<3} {}  [rolled_back={}]  files: {}",
+                        cp.turn_seq, cp.git_ref, cp.rolled_back, files
+                    );
+                }
             }
         }
     }
 
     Ok(())
+}
+
+fn format_chat_item_summary(kind: &ChatItemKind) -> String {
+    match kind {
+        ChatItemKind::UserMessage { text } => format!("[User] {text}"),
+        ChatItemKind::AssistantMessage {
+            text,
+            model_display,
+            ..
+        } => format!("[Assistant · {model_display}] {text}"),
+        ChatItemKind::ModelSwitch {
+            from_model,
+            to_model,
+            ..
+        } => format!("[ModelSwitch] {from_model} -> {to_model}"),
+        ChatItemKind::ContextHandoff { packet } => format!("[Handoff] {}", packet.goal),
+        ChatItemKind::TerminalProgress { progress } => {
+            format!("[Build] `{}` -> {:?}", progress.command, progress.state)
+        }
+        ChatItemKind::SubagentEvent {
+            role,
+            status,
+            summary,
+            ..
+        } => format!("[Subagent · {role}] ({status}) {summary}"),
+        ChatItemKind::DesignAnnotation {
+            selector,
+            attribute_name,
+            note,
+            ..
+        } => format!("[Design] {selector} [{attribute_name}]: {note}"),
+        ChatItemKind::ToolCall {
+            tool_name,
+            summary,
+            status,
+        } => format!("[Tool · {tool_name}] ({status}) {summary}"),
+        ChatItemKind::ApprovalRequest {
+            tool_name,
+            summary,
+            decision,
+            ..
+        } => format!(
+            "[Approval · {tool_name}] ({}) {summary}",
+            decision.label()
+        ),
+        ChatItemKind::Checkpoint {
+            checkpoint_ref,
+            files_changed,
+            rolled_back,
+            ..
+        } => format!(
+            "[Checkpoint] {checkpoint_ref} ({} files, rolled_back={rolled_back})",
+            files_changed.len()
+        ),
+        ChatItemKind::ReviewComment {
+            file_path,
+            start_line,
+            end_line,
+            comment,
+        } => format!("[Review] {file_path}:{start_line}-{end_line}: {comment}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_all_new_and_existing_subcommands() {
+        let daemon = Cli::try_parse_from([
+            "athena",
+            "daemon",
+            "--bind",
+            "127.0.0.1:9001",
+            "--token",
+            "sec",
+            "--repo",
+            "/tmp/repo",
+        ])
+        .unwrap();
+        match daemon.command.unwrap() {
+            Commands::Daemon { bind, token, repo } => {
+                assert_eq!(bind.port(), 9001);
+                assert_eq!(token.as_deref(), Some("sec"));
+                assert_eq!(repo, Some(PathBuf::from("/tmp/repo")));
+            }
+            _ => panic!("expected Daemon"),
+        }
+
+        let mcp = Cli::try_parse_from(["athena", "mcp", "--repo", "/tmp/r"]).unwrap();
+        assert!(matches!(mcp.command, Some(Commands::Mcp { .. })));
+
+        let start = Cli::try_parse_from([
+            "athena",
+            "thread",
+            "start",
+            "Fix bug",
+            "--worktree",
+            "--base",
+            "main",
+            "--model",
+            "claude-sonnet-4-5",
+            "--permission",
+            "Supervised",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            start.command,
+            Some(Commands::Thread {
+                action: ThreadAction::Start {
+                    worktree: true,
+                    json: true,
+                    ..
+                }
+            })
+        ));
+
+        let send = Cli::try_parse_from([
+            "athena",
+            "thread",
+            "send",
+            "t-123",
+            "Hello world",
+            "--live",
+            "--wait",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            send.command,
+            Some(Commands::Thread {
+                action: ThreadAction::Send {
+                    live: true,
+                    wait: true,
+                    json: true,
+                    ..
+                }
+            })
+        ));
+
+        let cps = Cli::try_parse_from(["athena", "checkpoints", "t-123", "--json"]).unwrap();
+        assert!(matches!(
+            cps.command,
+            Some(Commands::Checkpoints { json: true, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn thread_start_and_sync_send_persist_messages() {
+        let store = AthenaStore::open_in_memory().unwrap();
+        let temp_dir = std::env::temp_dir();
+
+        let thread = start_thread_in_store(
+            &store,
+            &temp_dir,
+            "CLI workflow test".into(),
+            false,
+            None,
+            Some("claude-sonnet-4-5".into()),
+            Some("Auto-accept edits".into()),
+        )
+        .unwrap();
+        assert_eq!(thread.active_model.model_id, "claude-sonnet-4-5");
+        assert_eq!(thread.permission_mode, PermissionMode::AutoAcceptEdits);
+
+        run_thread_send(
+            store.clone(),
+            temp_dir,
+            thread.id.clone(),
+            "Verify CLI turn execution".into(),
+            false,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let items = store.list_chat_items(&thread.id).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(matches!(items[0].kind, ChatItemKind::UserMessage { .. }));
+        assert!(matches!(
+            items[1].kind,
+            ChatItemKind::AssistantMessage { .. }
+        ));
+    }
 }

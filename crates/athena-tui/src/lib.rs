@@ -1,7 +1,8 @@
 use anyhow::Result;
 use athena_agents::ModelSwitcher;
 use athena_core::{
-    AsciiPreset, ChatItemKind, FollowUpMode, ModelRef, Thread, render_ascii_field,
+    ApprovalDecision, AsciiPreset, ChatItemKind, FollowUpMode, ModelRef, PermissionMode, Thread,
+    render_ascii_field,
 };
 use athena_store::AthenaStore;
 use athena_swarm::{BuddyMood, derive_buddy_mood};
@@ -17,8 +18,14 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, Paragraph, Tabs, Wrap};
+use std::collections::HashSet;
 use std::io;
 use std::time::Duration as StdDuration;
+
+const AMBER: Color = Color::Rgb(245, 158, 11);
+const POLL_INTERVAL_MS: u64 = 160;
+const ACTIVE_IDLE_POLLS_PER_TICK: u8 = 4;
+const QUIET_IDLE_POLLS_PER_TICK: u8 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TuiTab {
@@ -35,11 +42,28 @@ pub struct AthenaTuiApp {
     composing: bool,
     composer_buf: String,
     frame_tick: usize,
+    idle_polls: u8,
     status_flash: String,
 }
 
 impl AthenaTuiApp {
     pub fn new(store: AthenaStore) -> Self {
+        let status_flash = match store.recover_orphaned_runtime_state() {
+            Ok(report)
+                if report.retired_subagents > 0
+                    || report.retired_swarm_workers > 0
+                    || report.settled_approvals > 0 =>
+            {
+                format!(
+                    "Recovered orphaned runtime state ({} subagents, {} swarm workers, {} approvals) · [p] perms [a]/[x] approval [m] model [q] quit",
+                    report.retired_subagents,
+                    report.retired_swarm_workers,
+                    report.settled_approvals
+                )
+            }
+            _ => "Terminal-only mode · [i] compose, [m] model, [p] perms, [f] Steer/Queue, [a]/[x] approval, [z] snooze, [s] settle, [A] archive, [q] quit".into(),
+        };
+
         Self {
             store,
             tab: TuiTab::Chat,
@@ -47,7 +71,8 @@ impl AthenaTuiApp {
             composing: false,
             composer_buf: String::new(),
             frame_tick: 0,
-            status_flash: "Terminal-only mode · Press [i] to compose, [m] swap model, [f] Steer/Queue, [z] snooze, [s] settle, [q] quit".into(),
+            idle_polls: 0,
+            status_flash,
         }
     }
 
@@ -67,58 +92,122 @@ impl AthenaTuiApp {
     }
 
     fn event_loop(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+        let mut needs_redraw = true;
         loop {
-            terminal.draw(|f| self.draw(f))?;
-
-            if event::poll(StdDuration::from_millis(160))? {
-                if let Event::Key(key) = event::read()? {
-                    if key.kind != KeyEventKind::Press {
-                        continue;
-                    }
-                    if self.composing {
-                        match key.code {
-                            KeyCode::Esc => {
-                                self.composing = false;
-                            }
-                            KeyCode::Enter => {
-                                self.submit_composer()?;
-                                self.composing = false;
-                            }
-                            KeyCode::Backspace => {
-                                self.composer_buf.pop();
-                            }
-                            KeyCode::Char(c) => {
-                                self.composer_buf.push(c);
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        match key.code {
-                            KeyCode::Char('q') => return Ok(()),
-                            KeyCode::Char('1') => self.tab = TuiTab::Chat,
-                            KeyCode::Char('2') => self.tab = TuiTab::Swarm,
-                            KeyCode::Char('3') => self.tab = TuiTab::Environments,
-                            KeyCode::Char('4') => self.tab = TuiTab::Automations,
-                            KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
-                            KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
-                            KeyCode::Char('i') => self.composing = true,
-                            KeyCode::Char('m') => self.cycle_model()?,
-                            KeyCode::Char('f') => self.toggle_follow_up()?,
-                            KeyCode::Char('z') => self.snooze_selected()?,
-                            KeyCode::Char('s') => self.settle_selected()?,
-                            KeyCode::Char('a') => self.archive_selected()?,
-                            KeyCode::Char('n') => self.create_new_thread()?,
-                            _ => {}
-                        }
-                    }
-                }
+            if needs_redraw {
+                terminal.draw(|f| self.draw(f))?;
+                needs_redraw = false;
             }
-            self.frame_tick = self.frame_tick.wrapping_add(1);
+
+            if event::poll(StdDuration::from_millis(POLL_INTERVAL_MS))? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if self.handle_key(key.code)? {
+                            return Ok(());
+                        }
+                        needs_redraw = true;
+                    }
+                    Event::Resize(_, _) => {
+                        needs_redraw = true;
+                    }
+                    _ => {}
+                }
+            } else if self.on_idle_poll() {
+                needs_redraw = true;
+            }
         }
+    }
+
+    fn handle_key(&mut self, code: KeyCode) -> Result<bool> {
+        self.idle_polls = 0;
+        self.frame_tick = self.frame_tick.wrapping_add(1);
+
+        if self.composing {
+            match code {
+                KeyCode::Esc => {
+                    self.composing = false;
+                }
+                KeyCode::Enter => {
+                    self.submit_composer()?;
+                    self.composing = false;
+                }
+                KeyCode::Backspace => {
+                    self.composer_buf.pop();
+                }
+                KeyCode::Char(c) => {
+                    self.composer_buf.push(c);
+                }
+                _ => {}
+            }
+            return Ok(false);
+        }
+
+        match code {
+            KeyCode::Char('q') => return Ok(true),
+            KeyCode::Char('1') => self.tab = TuiTab::Chat,
+            KeyCode::Char('2') => self.tab = TuiTab::Swarm,
+            KeyCode::Char('3') => self.tab = TuiTab::Environments,
+            KeyCode::Char('4') => self.tab = TuiTab::Automations,
+            KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
+            KeyCode::Char('i') => self.composing = true,
+            KeyCode::Char('m') => self.cycle_model()?,
+            KeyCode::Char('p') => self.cycle_permission_mode()?,
+            KeyCode::Char('f') => self.toggle_follow_up()?,
+            KeyCode::Char('a') => self.resolve_latest_approval(ApprovalDecision::AllowOnce)?,
+            KeyCode::Char('x') => self.resolve_latest_approval(ApprovalDecision::Deny)?,
+            KeyCode::Char('z') => self.snooze_selected()?,
+            KeyCode::Char('s') => self.settle_selected()?,
+            KeyCode::Char('A') => self.archive_selected()?,
+            KeyCode::Char('n') => self.create_new_thread()?,
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn on_idle_poll(&mut self) -> bool {
+        self.idle_polls = self.idle_polls.saturating_add(1);
+        if self.idle_polls >= QUIET_IDLE_POLLS_PER_TICK {
+            self.idle_polls = 0;
+            self.frame_tick = self.frame_tick.wrapping_add(1);
+            return true;
+        }
+        if self.idle_polls.is_multiple_of(ACTIVE_IDLE_POLLS_PER_TICK) && self.has_active_work() {
+            self.idle_polls = 0;
+            self.frame_tick = self.frame_tick.wrapping_add(1);
+            return true;
+        }
+        false
+    }
+
+    fn has_active_work(&self) -> bool {
+        if self.composing {
+            return true;
+        }
+        let running_subs = self
+            .store
+            .list_subagents()
+            .unwrap_or_default()
+            .iter()
+            .any(|s| s.status == "Running");
+        if running_subs {
+            return true;
+        }
+        self.store
+            .list_swarm_workers()
+            .unwrap_or_default()
+            .iter()
+            .any(|w| w.state == "working")
     }
 
     fn current_threads(&self) -> Vec<Thread> {
         self.store.list_threads(None).unwrap_or_default()
+    }
+
+    fn select_thread_by_id(&mut self, thread_id: &str) {
+        if let Some(pos) = self.current_threads().iter().position(|t| t.id == thread_id) {
+            self.selected_thread_idx = pos;
+        }
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -151,9 +240,90 @@ impl AthenaTuiApp {
             next.clone(),
             Some("Switched from Athena Terminal Mode".into()),
         );
+        let thread_id = thread.id.clone();
         self.store.upsert_thread(&thread)?;
-        self.store.append_chat_item(&thread.id, switch)?;
-        self.status_flash = format!("Switched model to {}", next.display_name);
+        self.store.append_chat_item(&thread_id, switch)?;
+        self.select_thread_by_id(&thread_id);
+        self.status_flash = format!(
+            "Switched model to {} ({})",
+            next.display_name,
+            next.provider.short_tag()
+        );
+        Ok(())
+    }
+
+    fn cycle_permission_mode(&mut self) -> Result<()> {
+        if let Some(mut thread) = self.selected_thread() {
+            thread.permission_mode = thread.permission_mode.next();
+            let label = thread.permission_mode.short_label();
+            self.store.upsert_thread(&thread)?;
+            self.status_flash = format!("Permission mode set to {label}");
+        }
+        Ok(())
+    }
+
+    fn latest_pending_approval(&self, thread_id: &str) -> Option<(String, String)> {
+        if let Ok(reqs) = self.store.list_approval_requests(thread_id)
+            && let Some(req) = reqs
+                .into_iter()
+                .rev()
+                .find(|r| matches!(r.decision, ApprovalDecision::Pending))
+        {
+            return Some((req.id, req.tool_name));
+        }
+        if let Ok(items) = self.store.list_chat_items(thread_id) {
+            for item in items.into_iter().rev() {
+                if let ChatItemKind::ApprovalRequest {
+                    request_id,
+                    tool_name,
+                    decision: ApprovalDecision::Pending,
+                    ..
+                } = item.kind
+                {
+                    return Some((request_id, tool_name));
+                }
+            }
+        }
+        None
+    }
+
+    fn count_pending_approvals(&self, thread_id: &str) -> usize {
+        let mut ids = HashSet::new();
+        if let Ok(reqs) = self.store.list_approval_requests(thread_id) {
+            for req in reqs {
+                if matches!(req.decision, ApprovalDecision::Pending) {
+                    ids.insert(req.id);
+                }
+            }
+        }
+        if let Ok(items) = self.store.list_chat_items(thread_id) {
+            for item in items {
+                if let ChatItemKind::ApprovalRequest {
+                    request_id,
+                    decision: ApprovalDecision::Pending,
+                    ..
+                } = item.kind
+                {
+                    ids.insert(request_id);
+                }
+            }
+        }
+        ids.len()
+    }
+
+    fn resolve_latest_approval(&mut self, decision: ApprovalDecision) -> Result<()> {
+        let Some(thread) = self.selected_thread() else {
+            return Ok(());
+        };
+        let Some((request_id, tool_name)) = self.latest_pending_approval(&thread.id) else {
+            self.status_flash = "No pending approval requests on this thread".into();
+            return Ok(());
+        };
+        self.store.resolve_approval_request(&request_id, &decision)?;
+        self.status_flash = format!(
+            "{} approval for `{tool_name}` ({request_id})",
+            decision.label()
+        );
         Ok(())
     }
 
@@ -394,27 +564,52 @@ impl AthenaTuiApp {
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(4), Constraint::Min(6)])
+            .constraints([Constraint::Length(5), Constraint::Min(6)])
             .split(area);
 
+        let checkpoints = self.store.list_checkpoints(&thread.id).unwrap_or_default();
+        let pending_approvals = self.count_pending_approvals(&thread.id);
         let follow_label = match thread.follow_up_mode {
             FollowUpMode::Steer => "Steer",
             FollowUpMode::Queue => "Queue",
         };
+        let perm_label = thread.permission_mode.short_label();
+        let perm_color = match thread.permission_mode {
+            PermissionMode::Supervised => AMBER,
+            PermissionMode::AutoAcceptEdits => Color::LightBlue,
+            PermissionMode::Auto => Color::Cyan,
+            PermissionMode::FullAccess => Color::Green,
+        };
+        let mut line1 = vec![
+            Span::styled(&thread.title, Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(format!("  ·  {}", thread.status.label())),
+            Span::raw("  ·  Perm: "),
+            Span::styled(
+                perm_label,
+                Style::default()
+                    .fg(perm_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if pending_approvals > 0 {
+            line1.push(Span::styled(
+                format!("  ·  {pending_approvals} pending [a]/[x]"),
+                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+            ));
+        }
         let header = Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled(&thread.title, Style::default().add_modifier(Modifier::BOLD)),
-                Span::raw(format!("  ·  {}", thread.status.label())),
-            ]),
+            Line::from(line1),
             Line::from(format!(
-                "Model: {} ({})  |  Follow-up: {}  |  Branch: {}  |  Ctx: {}%",
+                "Model: {} ({})  |  Follow-up: {}  |  Branch: {}  |  Ctx: {}%  |  Ckpts: {}",
                 thread.active_model.display_name,
                 thread.active_model.provider.short_tag(),
                 follow_label,
                 thread.worktree_branch.as_deref().unwrap_or("main"),
-                thread.context.percentage()
+                thread.context.percentage(),
+                checkpoints.len(),
             )),
         ])
+        .wrap(Wrap { trim: true })
         .block(
             Block::default()
                 .borders(Borders::ALL)
@@ -509,6 +704,106 @@ impl AthenaTuiApp {
                         format!("[Tool {tool_name} · {status}] {summary}"),
                         Style::default().fg(Color::Green),
                     )));
+                    lines.push(Line::default());
+                }
+                ChatItemKind::ApprovalRequest {
+                    tool_name,
+                    summary,
+                    decision,
+                    subagent_role,
+                    ..
+                } => {
+                    let via = subagent_role
+                        .as_deref()
+                        .map(|r| format!(" · via {r}"))
+                        .unwrap_or_default();
+                    match decision {
+                        ApprovalDecision::Pending => {
+                            lines.push(Line::from(vec![
+                                Span::styled(
+                                    format!("[Approval Pending · {tool_name}{via}] "),
+                                    Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(summary, Style::default().fg(AMBER)),
+                            ]));
+                            lines.push(Line::from(Span::styled(
+                                "  -> [a] allow / [x] deny",
+                                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                            )));
+                        }
+                        ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => {
+                            lines.push(Line::from(Span::styled(
+                                format!(
+                                    "[Approval {} · {tool_name}{via}] {summary}",
+                                    decision.label()
+                                ),
+                                Style::default().fg(Color::Green),
+                            )));
+                        }
+                        ApprovalDecision::Deny => {
+                            lines.push(Line::from(Span::styled(
+                                format!(
+                                    "[Approval {} · {tool_name}{via}] {summary}",
+                                    decision.label()
+                                ),
+                                Style::default().fg(Color::Red),
+                            )));
+                        }
+                        ApprovalDecision::DenyWithFeedback(ref feedback) => {
+                            lines.push(Line::from(Span::styled(
+                                format!(
+                                    "[Approval {} · {tool_name}{via}] {summary} ({feedback})",
+                                    decision.label()
+                                ),
+                                Style::default().fg(Color::Red),
+                            )));
+                        }
+                    }
+                    lines.push(Line::default());
+                }
+                ChatItemKind::Checkpoint {
+                    checkpoint_ref,
+                    turn_seq,
+                    files_changed,
+                    rolled_back,
+                } => {
+                    let file_word = if files_changed.len() == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    };
+                    let mut spans = vec![Span::styled(
+                        format!(
+                            "── ⚑ Checkpoint {checkpoint_ref} (turn #{turn_seq} · {} {file_word}) ",
+                            files_changed.len()
+                        ),
+                        Style::default().fg(Color::LightCyan),
+                    )];
+                    if rolled_back {
+                        spans.push(Span::styled(
+                            "[ROLLED BACK] ",
+                            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    spans.push(Span::styled("──", Style::default().fg(Color::LightCyan)));
+                    lines.push(Line::from(spans));
+                    lines.push(Line::default());
+                }
+                ChatItemKind::ReviewComment {
+                    file_path,
+                    start_line,
+                    end_line,
+                    comment,
+                } => {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("[Review {file_path}:{start_line}-{end_line}] "),
+                            Style::default()
+                                .fg(Color::LightYellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(comment, Style::default().fg(Color::White)),
+                    ]));
                     lines.push(Line::default());
                 }
             }
@@ -685,5 +980,416 @@ impl AthenaTuiApp {
             .gauge_style(Style::default().fg(Color::Cyan))
             .percent(avg_pct.min(100));
         f.render_widget(gauge, chunks[2]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use athena_core::ProviderKind;
+    use athena_store::{
+        StoredApprovalRequest, StoredCheckpoint, StoredSubagent, StoredSwarmWorker,
+    };
+    use ratatui::backend::TestBackend;
+
+    fn test_store_with_thread() -> (AthenaStore, Thread) {
+        let store = AthenaStore::open_in_memory().expect("in-memory store");
+        let model = ModelRef::default_catalog().into_iter().next().unwrap();
+        let mut thread = Thread::new("proj-test", "TUI Upgrade Verification", model, "env-local");
+        thread.worktree_branch = Some("athena/tui-upgrade".into());
+        store.upsert_thread(&thread).expect("upsert thread");
+        (store, thread)
+    }
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn startup_recovery_sets_flash_when_orphans_exist() {
+        let (store, thread) = test_store_with_thread();
+        store
+            .upsert_subagent(&StoredSubagent {
+                id: "orphan-sub-1".into(),
+                thread_id: thread.id.clone(),
+                role: "Stale Runner".into(),
+                model: "Claude Sonnet 4.5".into(),
+                env_id: "env-local".into(),
+                status: "Running".into(),
+                progress_pct: 50,
+                last_action: "Mid-flight before crash".into(),
+                elapsed_secs: 42,
+            })
+            .unwrap();
+        store
+            .upsert_swarm_worker(&StoredSwarmWorker {
+                id: "orphan-sw-1".into(),
+                name: "orphan-worker".into(),
+                model: "GPT-5 Codex".into(),
+                workspace: "branch".into(),
+                state: "working".into(),
+                brief: "Orphaned worker".into(),
+                updated_at: Utc::now(),
+            })
+            .unwrap();
+        store
+            .upsert_approval_request(&StoredApprovalRequest {
+                id: "orphan-req-1".into(),
+                thread_id: thread.id.clone(),
+                tool_name: "shell_exec".into(),
+                summary: "rm -rf target".into(),
+                options: vec!["Allow".into(), "Deny".into()],
+                decision: ApprovalDecision::Pending,
+                subagent_role: None,
+                created_at: Utc::now(),
+                resolved_at: None,
+            })
+            .unwrap();
+
+        let app = AthenaTuiApp::new(store.clone());
+        assert!(app.status_flash.contains("Recovered orphaned runtime state"));
+        assert!(app.status_flash.contains("1 subagents"));
+        assert!(app.status_flash.contains("1 swarm workers"));
+        assert!(app.status_flash.contains("1 approvals"));
+
+        let subs = store.list_subagents().unwrap();
+        assert_eq!(subs[0].status, "Interrupted");
+        let workers = store.list_swarm_workers().unwrap();
+        assert_eq!(workers[0].state, "stopped");
+        let approvals = store.list_approval_requests(&thread.id).unwrap();
+        assert_eq!(approvals[0].decision, ApprovalDecision::Deny);
+    }
+
+    #[test]
+    fn permission_mode_cycles_with_p_and_persists() {
+        let (store, thread) = test_store_with_thread();
+        let mut app = AthenaTuiApp::new(store.clone());
+
+        assert_eq!(
+            store.get_thread(&thread.id).unwrap().unwrap().permission_mode,
+            PermissionMode::FullAccess
+        );
+
+        let expected = [
+            PermissionMode::Supervised,
+            PermissionMode::AutoAcceptEdits,
+            PermissionMode::Auto,
+            PermissionMode::FullAccess,
+        ];
+        for mode in expected {
+            assert!(!app.handle_key(KeyCode::Char('p')).unwrap());
+            let persisted = store.get_thread(&thread.id).unwrap().unwrap();
+            assert_eq!(persisted.permission_mode, mode);
+            assert!(app.status_flash.contains(mode.short_label()));
+        }
+    }
+
+    #[test]
+    fn approval_resolution_with_a_and_x_updates_store_and_timeline() {
+        let (store, thread) = test_store_with_thread();
+        let mut app = AthenaTuiApp::new(store.clone());
+
+        let t0 = Utc::now() - Duration::seconds(10);
+        let t1 = Utc::now();
+
+        for (id, tool, ts) in [
+            ("req-older", "git_push", t0),
+            ("req-latest", "bash_exec", t1),
+        ] {
+            store
+                .upsert_approval_request(&StoredApprovalRequest {
+                    id: id.into(),
+                    thread_id: thread.id.clone(),
+                    tool_name: tool.into(),
+                    summary: format!("Run {tool}"),
+                    options: vec!["Allow once".into(), "Deny".into()],
+                    decision: ApprovalDecision::Pending,
+                    subagent_role: None,
+                    created_at: ts,
+                    resolved_at: None,
+                })
+                .unwrap();
+            store
+                .append_chat_item(
+                    &thread.id,
+                    ChatItemKind::ApprovalRequest {
+                        request_id: id.into(),
+                        tool_name: tool.into(),
+                        summary: format!("Run {tool}"),
+                        options: vec!["Allow once".into(), "Deny".into()],
+                        decision: ApprovalDecision::Pending,
+                        subagent_role: None,
+                    },
+                )
+                .unwrap();
+        }
+
+        // [a] resolves latest pending request (`req-latest`) as AllowOnce.
+        app.handle_key(KeyCode::Char('a')).unwrap();
+        let reqs = store.list_approval_requests(&thread.id).unwrap();
+        assert_eq!(reqs[0].id, "req-older");
+        assert_eq!(reqs[0].decision, ApprovalDecision::Pending);
+        assert_eq!(reqs[1].id, "req-latest");
+        assert_eq!(reqs[1].decision, ApprovalDecision::AllowOnce);
+        assert!(app.status_flash.contains("Allowed"));
+        assert!(app.status_flash.contains("bash_exec"));
+
+        // [x] resolves remaining pending request (`req-older`) as Deny.
+        app.handle_key(KeyCode::Char('x')).unwrap();
+        let reqs = store.list_approval_requests(&thread.id).unwrap();
+        assert_eq!(reqs[0].decision, ApprovalDecision::Deny);
+        assert!(app.status_flash.contains("Denied"));
+        assert!(app.status_flash.contains("git_push"));
+
+        // Both inline ChatItemKind::ApprovalRequest entries were updated too.
+        let items = store.list_chat_items(&thread.id).unwrap();
+        let decisions: Vec<(&str, &ApprovalDecision)> = items
+            .iter()
+            .filter_map(|i| match &i.kind {
+                ChatItemKind::ApprovalRequest {
+                    request_id,
+                    decision,
+                    ..
+                } => Some((request_id.as_str(), decision)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            decisions,
+            vec![
+                ("req-older", &ApprovalDecision::Deny),
+                ("req-latest", &ApprovalDecision::AllowOnce),
+            ]
+        );
+
+        // No pending approvals left -> graceful flash note.
+        app.handle_key(KeyCode::Char('a')).unwrap();
+        assert!(app.status_flash.contains("No pending approval"));
+    }
+
+    #[test]
+    fn model_switch_with_m_preserves_per_provider_conversation_ids() {
+        let (store, mut thread) = test_store_with_thread();
+        assert_eq!(thread.active_model.provider, ProviderKind::Agy);
+        thread.set_conversation_id_for(ProviderKind::Agy, "agy-session-42");
+        store.upsert_thread(&thread).unwrap();
+
+        let mut app = AthenaTuiApp::new(store.clone());
+        let catalog = ModelRef::default_catalog();
+
+        // Switch Agy -> ClaudeCode: must not leak agy-session-42 into ClaudeCode.
+        app.handle_key(KeyCode::Char('m')).unwrap();
+        let mut after_first = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(after_first.active_model.provider, ProviderKind::ClaudeCode);
+        assert_eq!(after_first.conversation_id, None);
+        assert_eq!(
+            after_first
+                .conversation_id_for(ProviderKind::Agy)
+                .as_deref(),
+            Some("agy-session-42")
+        );
+
+        // Record a ClaudeCode session ID and switch to another ClaudeCode model.
+        after_first.set_conversation_id_for(ProviderKind::ClaudeCode, "claude-session-99");
+        store.upsert_thread(&after_first).unwrap();
+        app.handle_key(KeyCode::Char('m')).unwrap();
+        let after_second = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(after_second.active_model.provider, ProviderKind::ClaudeCode);
+        assert_eq!(
+            after_second.conversation_id.as_deref(),
+            Some("claude-session-99")
+        );
+
+        // Cycle remaining models to wrap back to Agy and verify Agy's session ID restores.
+        for _ in 2..catalog.len() {
+            app.handle_key(KeyCode::Char('m')).unwrap();
+        }
+        let back_to_agy = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(back_to_agy.active_model.provider, ProviderKind::Agy);
+        assert_eq!(
+            back_to_agy.conversation_id.as_deref(),
+            Some("agy-session-42")
+        );
+        assert_eq!(
+            back_to_agy
+                .conversation_id_for(ProviderKind::ClaudeCode)
+                .as_deref(),
+            Some("claude-session-99")
+        );
+
+        let switch_count = store
+            .list_chat_items(&thread.id)
+            .unwrap()
+            .iter()
+            .filter(|i| matches!(i.kind, ChatItemKind::ModelSwitch { .. }))
+            .count();
+        assert_eq!(switch_count, catalog.len());
+    }
+
+    #[test]
+    fn idle_polls_throttle_frame_tick_when_quiet_and_active() {
+        let (store, thread) = test_store_with_thread();
+        let mut app = AthenaTuiApp::new(store.clone());
+
+        assert_eq!(app.frame_tick, 0);
+        for _ in 0..(QUIET_IDLE_POLLS_PER_TICK - 1) {
+            assert!(!app.on_idle_poll());
+            assert_eq!(app.frame_tick, 0);
+        }
+        assert!(app.on_idle_poll());
+        assert_eq!(app.frame_tick, 1);
+
+        // Adding a running subagent switches to the faster active idle cadence.
+        store
+            .upsert_subagent(&StoredSubagent {
+                id: "active-sub".into(),
+                thread_id: thread.id,
+                role: "Verifier".into(),
+                model: "Gemini 4 Neon".into(),
+                env_id: "env-local".into(),
+                status: "Running".into(),
+                progress_pct: 25,
+                last_action: "Testing".into(),
+                elapsed_secs: 3,
+            })
+            .unwrap();
+
+        for _ in 0..(ACTIVE_IDLE_POLLS_PER_TICK - 1) {
+            assert!(!app.on_idle_poll());
+            assert_eq!(app.frame_tick, 1);
+        }
+        assert!(app.on_idle_poll());
+        assert_eq!(app.frame_tick, 2);
+    }
+
+    #[test]
+    fn renders_new_chat_item_kinds_and_permission_mode_with_test_backend() {
+        let (store, mut thread) = test_store_with_thread();
+        thread.permission_mode = PermissionMode::Supervised;
+        store.upsert_thread(&thread).unwrap();
+
+        let app = AthenaTuiApp::new(store.clone());
+
+        store
+            .upsert_checkpoint(&StoredCheckpoint {
+                id: "cp-1".into(),
+                thread_id: thread.id.clone(),
+                turn_seq: 1,
+                git_ref: "refs/athena/checkpoints/turn-1".into(),
+                cwd: "/tmp/repo".into(),
+                files_changed: vec!["src/lib.rs".into(), "Cargo.toml".into(), "README.md".into()],
+                rolled_back: false,
+                created_at: Utc::now(),
+            })
+            .unwrap();
+
+        store
+            .append_chat_item(
+                &thread.id,
+                ChatItemKind::ApprovalRequest {
+                    request_id: "req-pending".into(),
+                    tool_name: "cargo_publish".into(),
+                    summary: "Publish crate to registry".into(),
+                    options: vec!["Allow once".into(), "Deny".into()],
+                    decision: ApprovalDecision::Pending,
+                    subagent_role: Some("Release Bot".into()),
+                },
+            )
+            .unwrap();
+        store
+            .append_chat_item(
+                &thread.id,
+                ChatItemKind::ApprovalRequest {
+                    request_id: "req-done".into(),
+                    tool_name: "git_commit".into(),
+                    summary: "Commit lockfile".into(),
+                    options: vec!["Allow once".into(), "Deny".into()],
+                    decision: ApprovalDecision::AllowOnce,
+                    subagent_role: None,
+                },
+            )
+            .unwrap();
+        store
+            .append_chat_item(
+                &thread.id,
+                ChatItemKind::Checkpoint {
+                    checkpoint_ref: "refs/athena/cp-1".into(),
+                    turn_seq: 1,
+                    files_changed: vec!["a.rs".into(), "b.rs".into(), "c.rs".into()],
+                    rolled_back: false,
+                },
+            )
+            .unwrap();
+        store
+            .append_chat_item(
+                &thread.id,
+                ChatItemKind::Checkpoint {
+                    checkpoint_ref: "refs/athena/cp-2".into(),
+                    turn_seq: 2,
+                    files_changed: vec!["d.rs".into(), "e.rs".into()],
+                    rolled_back: true,
+                },
+            )
+            .unwrap();
+        store
+            .append_chat_item(
+                &thread.id,
+                ChatItemKind::ReviewComment {
+                    file_path: "crates/athena-tui/src/lib.rs".into(),
+                    start_line: 42,
+                    end_line: 58,
+                    comment: "Avoid redundant redraws when idle".into(),
+                },
+            )
+            .unwrap();
+
+        let backend = TestBackend::new(160, 42);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("Perm: Supervised"), "rendered:\n{rendered}");
+        assert!(rendered.contains("Ckpts: 1"), "rendered:\n{rendered}");
+        assert!(
+            rendered.contains("[Approval Pending · cargo_publish · via Release Bot]"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("[a] allow / [x] deny"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("[Approval Allowed · git_commit] Commit lockfile"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Checkpoint refs/athena/cp-1 (turn #1 · 3 files)"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Checkpoint refs/athena/cp-2 (turn #2 · 2 files) [ROLLED BACK]"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "[Review crates/athena-tui/src/lib.rs:42-58] Avoid redundant redraws when idle"
+            ),
+            "rendered:\n{rendered}"
+        );
+
+        // Verify pending approval cells use the amber highlight color.
+        let buf = terminal.backend().buffer();
+        let has_amber = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| &buf[(x, y)]))
+            .any(|cell| cell.fg == AMBER && cell.symbol() == "A");
+        assert!(has_amber, "expected amber styling for pending approval");
     }
 }

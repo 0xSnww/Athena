@@ -1,7 +1,6 @@
 use crate::state::AthenaWorkspace;
 use crate::theme::AthenaTheme;
 use crate::widgets::{glass_card, glass_pill_btn, status_badge};
-use athena_git::GitWorktreeManager;
 use gpui_kit::{
     Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
     Window, div, px,
@@ -43,7 +42,7 @@ pub fn render_worktrees(
                 .child(
                     glass_pill_btn("wt-refresh", "↻ Refresh", false, None).on_click(
                         cx.listener(|this, _, _, cx| {
-                            this.refresh_worktrees();
+                            this.refresh_worktrees_async();
                             cx.notify();
                         }),
                     ),
@@ -124,9 +123,7 @@ pub fn render_worktrees(
                     Some(AthenaTheme::status_rose()),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let _ = GitWorktreeManager::remove_worktree(&this.repo_root, &wt_path);
-                    this.refresh_worktrees();
-                    cx.notify();
+                    this.remove_worktree_guarded(wt_path.clone(), cx);
                 })),
             );
         }

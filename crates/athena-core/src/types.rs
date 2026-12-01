@@ -1,6 +1,202 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use uuid::Uuid;
+
+/// Resolves the current OS username without hardcoding a developer name.
+pub fn default_username() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "user".into())
+}
+
+/// Native permission modes inspired by T3 Code (never faked if provider lacks enforcement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+pub enum PermissionMode {
+    Supervised,
+    AutoAcceptEdits,
+    Auto,
+    #[default]
+    FullAccess,
+}
+
+impl PermissionMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Supervised => "Supervised",
+            Self::AutoAcceptEdits => "Auto-accept edits",
+            Self::Auto => "Auto",
+            Self::FullAccess => "Full access",
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Supervised => "Supervised",
+            Self::AutoAcceptEdits => "Auto-Edits",
+            Self::Auto => "Auto",
+            Self::FullAccess => "Full Access",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Supervised => Self::AutoAcceptEdits,
+            Self::AutoAcceptEdits => Self::Auto,
+            Self::Auto => Self::FullAccess,
+            Self::FullAccess => Self::Supervised,
+        }
+    }
+
+    /// Clamps a child/subagent mode so it can never exceed its parent ceiling.
+    pub fn clamp_to_ceiling(self, ceiling: Self) -> Self {
+        if self > ceiling { ceiling } else { self }
+    }
+
+    pub fn from_label(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "supervised" => Self::Supervised,
+            "auto-accept edits" | "autoacceptedits" | "auto-edits" => Self::AutoAcceptEdits,
+            "auto" => Self::Auto,
+            _ => Self::FullAccess,
+        }
+    }
+}
+
+/// Underlying transport protocol for a provider adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProviderProtocol {
+    AcpJsonRpc,
+    ClaudeStreamJson,
+    CodexAppServer,
+    DirectHttpSse,
+}
+
+/// Honest capability matrix advertised by each provider adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCapabilities {
+    pub protocol: ProviderProtocol,
+    pub supports_steer: bool,
+    pub supports_fork: bool,
+    pub supports_rollback: bool,
+    pub supports_compact: bool,
+    pub supports_subagents: bool,
+    pub supports_native_approvals: bool,
+    pub permission_modes: Vec<PermissionMode>,
+}
+
+impl ProviderCapabilities {
+    pub fn for_provider(provider: ProviderKind) -> Self {
+        match provider {
+            ProviderKind::Agy => Self {
+                protocol: ProviderProtocol::AcpJsonRpc,
+                supports_steer: true,
+                supports_fork: false,
+                supports_rollback: false,
+                supports_compact: true,
+                supports_subagents: true,
+                supports_native_approvals: true,
+                permission_modes: vec![
+                    PermissionMode::Supervised,
+                    PermissionMode::Auto,
+                    PermissionMode::FullAccess,
+                ],
+            },
+            ProviderKind::ClaudeCode => Self {
+                protocol: ProviderProtocol::ClaudeStreamJson,
+                supports_steer: true,
+                supports_fork: true,
+                supports_rollback: true,
+                supports_compact: true,
+                supports_subagents: true,
+                supports_native_approvals: true,
+                permission_modes: vec![
+                    PermissionMode::Supervised,
+                    PermissionMode::AutoAcceptEdits,
+                    PermissionMode::Auto,
+                    PermissionMode::FullAccess,
+                ],
+            },
+            ProviderKind::Codex => Self {
+                protocol: ProviderProtocol::CodexAppServer,
+                supports_steer: true,
+                supports_fork: true,
+                supports_rollback: true,
+                supports_compact: true,
+                supports_subagents: true,
+                supports_native_approvals: true,
+                permission_modes: vec![
+                    PermissionMode::Supervised,
+                    PermissionMode::Auto,
+                    PermissionMode::FullAccess,
+                ],
+            },
+            ProviderKind::AnthropicApi
+            | ProviderKind::OpenAiApi
+            | ProviderKind::GeminiApi
+            | ProviderKind::Ollama => Self {
+                protocol: ProviderProtocol::DirectHttpSse,
+                supports_steer: false,
+                supports_fork: true,
+                supports_rollback: true,
+                supports_compact: false,
+                supports_subagents: false,
+                supports_native_approvals: false,
+                permission_modes: vec![PermissionMode::FullAccess],
+            },
+        }
+    }
+
+    pub fn supports_permission_mode(&self, mode: PermissionMode) -> bool {
+        self.permission_modes.contains(&mode)
+    }
+
+    /// Falls back to Supervised (or FullAccess for tool-less direct APIs) when a mode is unoffered.
+    pub fn effective_permission_mode(&self, requested: PermissionMode) -> PermissionMode {
+        if self.supports_permission_mode(requested) {
+            requested
+        } else if self.permission_modes.contains(&PermissionMode::Supervised) {
+            PermissionMode::Supervised
+        } else {
+            self.permission_modes
+                .first()
+                .copied()
+                .unwrap_or(PermissionMode::Supervised)
+        }
+    }
+}
+
+/// User decision on a native provider tool/command approval prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalDecision {
+    Pending,
+    AllowOnce,
+    AllowSession,
+    Deny,
+    DenyWithFeedback(String),
+}
+
+impl ApprovalDecision {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::AllowOnce => "Allowed",
+            Self::AllowSession => "Allowed (Session)",
+            Self::Deny => "Denied",
+            Self::DenyWithFeedback(_) => "Declined w/ Feedback",
+        }
+    }
+}
+
+/// Strategy used when transferring thread history across providers or fresh sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HandoffStrategy {
+    FullThreadBudgeted,
+    DeltaSinceLastSeen,
+}
 
 /// Supported agent CLI / API providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -386,6 +582,29 @@ pub enum ChatItemKind {
         summary: String,
         status: String,
     },
+    /// Native tool/command approval prompt surfaced inline (also bubbles subagent approvals).
+    ApprovalRequest {
+        request_id: String,
+        tool_name: String,
+        summary: String,
+        options: Vec<String>,
+        decision: ApprovalDecision,
+        subagent_role: Option<String>,
+    },
+    /// Hidden Git ref checkpoint recorded at turn boundaries for per-turn diffs & rollback.
+    Checkpoint {
+        checkpoint_ref: String,
+        turn_seq: i64,
+        files_changed: Vec<String>,
+        rolled_back: bool,
+    },
+    /// Inline diff / workspace file review comment attached to chat.
+    ReviewComment {
+        file_path: String,
+        start_line: u32,
+        end_line: u32,
+        comment: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -420,10 +639,18 @@ pub struct Thread {
     pub worktree_branch: Option<String>,
     pub active_model: ModelRef,
     pub follow_up_mode: FollowUpMode,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
     pub env_id: String,
     pub context: ContextMetrics,
     #[serde(default)]
     pub conversation_id: Option<String>,
+    /// Per-provider native session/thread IDs (`short_tag -> native_id`), keeping app thread identity independent.
+    #[serde(default)]
+    pub provider_conversations: BTreeMap<String, String>,
+    /// Last `ChatItem.seq` observed by each provider so switching back sends only a delta handoff.
+    #[serde(default)]
+    pub last_seen_seq_by_provider: BTreeMap<String, i64>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -444,13 +671,55 @@ impl Thread {
             worktree_branch: None,
             active_model,
             follow_up_mode: FollowUpMode::Steer,
+            permission_mode: PermissionMode::FullAccess,
             env_id: env_id.into(),
             context: ContextMetrics {
                 context_limit,
                 ..ContextMetrics::default()
             },
             conversation_id: None,
+            provider_conversations: BTreeMap::new(),
+            last_seen_seq_by_provider: BTreeMap::new(),
             updated_at: Utc::now(),
+        }
+    }
+
+    pub fn conversation_id_for(&self, provider: ProviderKind) -> Option<String> {
+        self.provider_conversations
+            .get(provider.short_tag())
+            .cloned()
+            .or_else(|| {
+                if self.active_model.provider == provider {
+                    self.conversation_id.clone()
+                } else {
+                    None
+                }
+            })
+    }
+
+    pub fn set_conversation_id_for(&mut self, provider: ProviderKind, native_id: impl Into<String>) {
+        let id = native_id.into();
+        self.provider_conversations
+            .insert(provider.short_tag().to_string(), id.clone());
+        if self.active_model.provider == provider {
+            self.conversation_id = Some(id);
+        }
+    }
+
+    pub fn last_seen_seq_for(&self, provider: ProviderKind) -> i64 {
+        self.last_seen_seq_by_provider
+            .get(provider.short_tag())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn mark_provider_seen_seq(&mut self, provider: ProviderKind, seq: i64) {
+        let entry = self
+            .last_seen_seq_by_provider
+            .entry(provider.short_tag().to_string())
+            .or_insert(0);
+        if seq > *entry {
+            *entry = seq;
         }
     }
 

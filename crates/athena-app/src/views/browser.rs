@@ -1,12 +1,12 @@
 use crate::state::AthenaWorkspace;
 use crate::theme::AthenaTheme;
-use crate::widgets::{glass_card, glass_pill_btn, square_lucide_btn, status_badge};
+use crate::widgets::{glass_card, glass_pill_btn, square_icon_btn, square_lucide_btn, status_badge};
 use athena_browser::DevicePreset;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 
 pub fn render_browser(
@@ -133,14 +133,90 @@ pub fn render_browser(
             })),
         );
 
+    // Multi-tab bar + Take Control toggle
+    let mut tabs_bar = glass_card()
+        .p(px(6.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0));
+    let mut tab_pills = div().flex().items_center().gap(px(4.0));
+    let tab_count = ws.browser_state.tabs.len();
+    for (idx, tab) in ws.browser_state.tabs.iter().enumerate() {
+        let tid_sel = tab.id.clone();
+        let tid_close = tab.id.clone();
+        let active = tab.id == ws.browser_state.active_tab_id;
+        tab_pills = tab_pills
+            .child(
+                glass_pill_btn(
+                    ("br-tab", idx),
+                    tab.title.clone(),
+                    active,
+                    Some(AthenaTheme::accent_cyan()),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_browser_tab(&tid_sel, window, cx);
+                })),
+            )
+            .children((tab_count > 1).then(|| {
+                square_icon_btn(("br-close", idx), "×", false, 18.0).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.close_browser_tab(&tid_close, window, cx);
+                    },
+                ))
+            }));
+    }
+    tab_pills = tab_pills.child(
+        square_icon_btn("br-new-tab", "+", false, 22.0).on_click(cx.listener(
+            |this, _, window, cx| {
+                this.open_new_browser_tab(window, cx);
+            },
+        )),
+    );
+    tabs_bar = tabs_bar.child(tab_pills).child(
+        glass_pill_btn(
+            "br-take-ctrl",
+            if ws.browser_state.user_override_control {
+                "✋ User Control"
+            } else {
+                "◉ Agent Ready"
+            },
+            ws.browser_state.user_override_control,
+            Some(AthenaTheme::status_amber()),
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.browser_state.toggle_take_control();
+            cx.notify();
+        })),
+    );
+
     let (pw, ph) = ws.browser_state.selected_device.dimensions();
+    let entity_for_bounds = cx.entity().clone();
+    let bounds_measurer = canvas(
+        move |bounds, _window, cx| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            entity_for_bounds.update(cx, |this, _cx| {
+                this.browser_state
+                    .update_measured_viewport(x as f64, y as f64, w as f64, h as f64);
+            });
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0();
+
     let viewport_placeholder = glass_card()
+        .relative()
         .flex_1()
         .h_full()
         .p(px(14.0))
         .flex()
         .flex_col()
         .justify_between()
+        .child(bounds_measurer)
         .child(
             div()
                 .flex()
@@ -377,6 +453,7 @@ pub fn render_browser(
         .flex()
         .flex_col()
         .gap(px(10.0))
+        .child(tabs_bar)
         .child(toolbar)
         .child(
             div()

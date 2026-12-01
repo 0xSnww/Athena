@@ -1,14 +1,60 @@
 use anyhow::{Context, Result};
 use athena_core::{
-    BuildState, ChatItem, ChatItemKind, ContextMetrics, FollowUpMode, ModelRef, Project,
-    ProviderKind, QueuedMessage, TerminalBuildProgress, Thread, ThreadStatus, UsageMeter,
+    ApprovalDecision, BuildState, ChatItem, ChatItemKind, ContextMetrics, FollowUpMode, ModelRef,
+    PermissionMode, Project, ProviderKind, QueuedMessage, TerminalBuildProgress, Thread,
+    ThreadStatus, UsageMeter, default_username,
 };
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCheckpoint {
+    pub id: String,
+    pub thread_id: String,
+    pub turn_seq: i64,
+    pub git_ref: String,
+    pub cwd: String,
+    pub files_changed: Vec<String>,
+    pub rolled_back: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredReviewComment {
+    pub id: String,
+    pub thread_id: String,
+    pub file_path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub comment: String,
+    pub dispatched: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredApprovalRequest {
+    pub id: String,
+    pub thread_id: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub options: Vec<String>,
+    pub decision: ApprovalDecision,
+    pub subagent_role: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    pub retired_subagents: usize,
+    pub retired_swarm_workers: usize,
+    pub settled_approvals: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredEnvironment {
@@ -246,10 +292,60 @@ impl AthenaStore {
                 cost_usd REAL NOT NULL,
                 window_label TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                turn_seq INTEGER NOT NULL,
+                git_ref TEXT NOT NULL,
+                cwd TEXT NOT NULL,
+                files_changed_json TEXT NOT NULL,
+                rolled_back INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS review_comments (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                comment TEXT NOT NULL,
+                dispatched INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS approval_requests (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                options_json TEXT NOT NULL,
+                decision_json TEXT NOT NULL,
+                subagent_role TEXT,
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_chat_items_thread_seq ON chat_items(thread_id, seq);
+            CREATE INDEX IF NOT EXISTS idx_checkpoints_thread_seq ON checkpoints(thread_id, turn_seq);
+            CREATE INDEX IF NOT EXISTS idx_review_comments_thread ON review_comments(thread_id, dispatched);
             ",
         )?;
-        // Backwards-compatible migration for existing SQLite databases created before conversation_id.
+        // Backwards-compatible migrations for existing SQLite databases.
         let _ = conn.execute("ALTER TABLE threads ADD COLUMN conversation_id TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE threads ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'Full access'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE threads ADD COLUMN provider_conversations_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE threads ADD COLUMN last_seen_seq_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
         Ok(())
     }
 
@@ -303,8 +399,9 @@ impl AthenaStore {
         conn.execute(
             "INSERT INTO threads (
                 id, project_id, title, status_json, worktree_path, worktree_branch,
-                active_model_json, follow_up_mode, env_id, context_json, conversation_id, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                active_model_json, follow_up_mode, env_id, context_json, conversation_id,
+                permission_mode, provider_conversations_json, last_seen_seq_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 project_id = excluded.project_id,
                 title = excluded.title,
@@ -316,6 +413,9 @@ impl AthenaStore {
                 env_id = excluded.env_id,
                 context_json = excluded.context_json,
                 conversation_id = excluded.conversation_id,
+                permission_mode = excluded.permission_mode,
+                provider_conversations_json = excluded.provider_conversations_json,
+                last_seen_seq_json = excluded.last_seen_seq_json,
                 updated_at = excluded.updated_at",
             params![
                 thread.id,
@@ -329,6 +429,9 @@ impl AthenaStore {
                 thread.env_id,
                 serde_json::to_string(&thread.context)?,
                 thread.conversation_id,
+                thread.permission_mode.label(),
+                serde_json::to_string(&thread.provider_conversations)?,
+                serde_json::to_string(&thread.last_seen_seq_by_provider)?,
                 thread.updated_at.to_rfc3339(),
             ],
         )?;
@@ -339,7 +442,8 @@ impl AthenaStore {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.query_row(
             "SELECT id, project_id, title, status_json, worktree_path, worktree_branch,
-                    active_model_json, follow_up_mode, env_id, context_json, updated_at, conversation_id
+                    active_model_json, follow_up_mode, env_id, context_json, updated_at,
+                    conversation_id, permission_mode, provider_conversations_json, last_seen_seq_json
              FROM threads WHERE id = ?1",
             params![thread_id],
             Self::row_to_thread,
@@ -354,7 +458,8 @@ impl AthenaStore {
         if let Some(pid) = project_id {
             let mut stmt = conn.prepare(
                 "SELECT id, project_id, title, status_json, worktree_path, worktree_branch,
-                        active_model_json, follow_up_mode, env_id, context_json, updated_at, conversation_id
+                        active_model_json, follow_up_mode, env_id, context_json, updated_at,
+                        conversation_id, permission_mode, provider_conversations_json, last_seen_seq_json
                  FROM threads WHERE project_id = ?1 ORDER BY updated_at DESC",
             )?;
             let rows = stmt.query_map(params![pid], Self::row_to_thread)?;
@@ -364,7 +469,8 @@ impl AthenaStore {
         } else {
             let mut stmt = conn.prepare(
                 "SELECT id, project_id, title, status_json, worktree_path, worktree_branch,
-                        active_model_json, follow_up_mode, env_id, context_json, updated_at, conversation_id
+                        active_model_json, follow_up_mode, env_id, context_json, updated_at,
+                        conversation_id, permission_mode, provider_conversations_json, last_seen_seq_json
                  FROM threads ORDER BY updated_at DESC",
             )?;
             let rows = stmt.query_map([], Self::row_to_thread)?;
@@ -382,6 +488,9 @@ impl AthenaStore {
         let context_json: String = row.get(9)?;
         let updated_str: String = row.get(10)?;
         let conversation_id: Option<String> = row.get(11)?;
+        let perm_str: String = row.get::<_, Option<String>>(12)?.unwrap_or_else(|| "Full access".into());
+        let prov_conv_json: String = row.get::<_, Option<String>>(13)?.unwrap_or_else(|| "{}".into());
+        let last_seen_json: String = row.get::<_, Option<String>>(14)?.unwrap_or_else(|| "{}".into());
 
         let status: ThreadStatus =
             serde_json::from_str(&status_json).unwrap_or(ThreadStatus::Active);
@@ -392,7 +501,12 @@ impl AthenaStore {
         } else {
             FollowUpMode::Steer
         };
+        let permission_mode = PermissionMode::from_label(&perm_str);
         let context: ContextMetrics = serde_json::from_str(&context_json).unwrap_or_default();
+        let provider_conversations: BTreeMap<String, String> =
+            serde_json::from_str(&prov_conv_json).unwrap_or_default();
+        let last_seen_seq_by_provider: BTreeMap<String, i64> =
+            serde_json::from_str(&last_seen_json).unwrap_or_default();
         let updated_at = DateTime::parse_from_rfc3339(&updated_str)
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now());
@@ -406,9 +520,12 @@ impl AthenaStore {
             worktree_branch: row.get(5)?,
             active_model,
             follow_up_mode,
+            permission_mode,
             env_id: row.get(8)?,
             context,
             conversation_id,
+            provider_conversations,
+            last_seen_seq_by_provider,
             updated_at,
         })
     }
@@ -919,6 +1036,251 @@ impl AthenaStore {
         Ok(())
     }
 
+    pub fn upsert_checkpoint(&self, cp: &StoredCheckpoint) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO checkpoints (id, thread_id, turn_seq, git_ref, cwd, files_changed_json, rolled_back, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               files_changed_json = excluded.files_changed_json,
+               rolled_back = excluded.rolled_back",
+            params![
+                cp.id,
+                cp.thread_id,
+                cp.turn_seq,
+                cp.git_ref,
+                cp.cwd,
+                serde_json::to_string(&cp.files_changed)?,
+                if cp.rolled_back { 1 } else { 0 },
+                cp.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_checkpoints(&self, thread_id: &str) -> Result<Vec<StoredCheckpoint>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, turn_seq, git_ref, cwd, files_changed_json, rolled_back, created_at
+             FROM checkpoints WHERE thread_id = ?1 ORDER BY turn_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            let files_json: String = row.get(5)?;
+            let rolled: i64 = row.get(6)?;
+            let ts: String = row.get(7)?;
+            Ok(StoredCheckpoint {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                turn_seq: row.get(2)?,
+                git_ref: row.get(3)?,
+                cwd: row.get(4)?,
+                files_changed: serde_json::from_str(&files_json).unwrap_or_default(),
+                rolled_back: rolled != 0,
+                created_at: DateTime::parse_from_rfc3339(&ts)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn mark_checkpoint_rolled_back(&self, git_ref: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE checkpoints SET rolled_back = 1 WHERE git_ref = ?1",
+            params![git_ref],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_review_comment(&self, rc: &StoredReviewComment) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO review_comments (id, thread_id, file_path, start_line, end_line, comment, dispatched, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               comment = excluded.comment,
+               dispatched = excluded.dispatched",
+            params![
+                rc.id,
+                rc.thread_id,
+                rc.file_path,
+                rc.start_line as i64,
+                rc.end_line as i64,
+                rc.comment,
+                if rc.dispatched { 1 } else { 0 },
+                rc.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pending_review_comments(&self, thread_id: &str) -> Result<Vec<StoredReviewComment>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, file_path, start_line, end_line, comment, dispatched, created_at
+             FROM review_comments WHERE thread_id = ?1 AND dispatched = 0 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            let disp: i64 = row.get(6)?;
+            let ts: String = row.get(7)?;
+            Ok(StoredReviewComment {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                file_path: row.get(2)?,
+                start_line: row.get::<_, i64>(3)? as u32,
+                end_line: row.get::<_, i64>(4)? as u32,
+                comment: row.get(5)?,
+                dispatched: disp != 0,
+                created_at: DateTime::parse_from_rfc3339(&ts)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn mark_review_comments_dispatched(&self, thread_id: &str) -> Result<usize> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let updated = conn.execute(
+            "UPDATE review_comments SET dispatched = 1 WHERE thread_id = ?1 AND dispatched = 0",
+            params![thread_id],
+        )?;
+        Ok(updated)
+    }
+
+    pub fn delete_review_comment(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute("DELETE FROM review_comments WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn upsert_approval_request(&self, req: &StoredApprovalRequest) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO approval_requests (id, thread_id, tool_name, summary, options_json, decision_json, subagent_role, created_at, resolved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               decision_json = excluded.decision_json,
+               resolved_at = excluded.resolved_at",
+            params![
+                req.id,
+                req.thread_id,
+                req.tool_name,
+                req.summary,
+                serde_json::to_string(&req.options)?,
+                serde_json::to_string(&req.decision)?,
+                req.subagent_role,
+                req.created_at.to_rfc3339(),
+                req.resolved_at.map(|d| d.to_rfc3339()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_approval_requests(&self, thread_id: &str) -> Result<Vec<StoredApprovalRequest>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, tool_name, summary, options_json, decision_json, subagent_role, created_at, resolved_at
+             FROM approval_requests WHERE thread_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            let opts_json: String = row.get(4)?;
+            let dec_json: String = row.get(5)?;
+            let ts: String = row.get(7)?;
+            let res: Option<String> = row.get(8)?;
+            Ok(StoredApprovalRequest {
+                id: row.get(0)?,
+                thread_id: row.get(1)?,
+                tool_name: row.get(2)?,
+                summary: row.get(3)?,
+                options: serde_json::from_str(&opts_json).unwrap_or_default(),
+                decision: serde_json::from_str(&dec_json).unwrap_or(ApprovalDecision::Pending),
+                subagent_role: row.get(6)?,
+                created_at: DateTime::parse_from_rfc3339(&ts)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                resolved_at: res.and_then(|s| {
+                    DateTime::parse_from_rfc3339(&s)
+                        .ok()
+                        .map(|d| d.with_timezone(&Utc))
+                }),
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn resolve_approval_request(&self, request_id: &str, decision: &ApprovalDecision) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let dec_json = serde_json::to_string(decision)?;
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE approval_requests SET decision_json = ?2, resolved_at = ?3 WHERE id = ?1",
+            params![request_id, dec_json, now],
+        )?;
+        // Also update the matching inline ChatItemKind::ApprovalRequest if present.
+        let mut stmt = conn.prepare(
+            "SELECT id, kind_json FROM chat_items WHERE kind_json LIKE '%ApprovalRequest%'",
+        )?;
+        let matches: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .flatten()
+            .collect();
+        drop(stmt);
+        for (item_id, kind_json) in matches {
+            if let Ok(mut kind) = serde_json::from_str::<ChatItemKind>(&kind_json)
+                && let ChatItemKind::ApprovalRequest {
+                    request_id: ref rid,
+                    decision: ref mut d,
+                    ..
+                } = kind
+                && rid == request_id
+            {
+                *d = decision.clone();
+                let updated = serde_json::to_string(&kind)?;
+                conn.execute(
+                    "UPDATE chat_items SET kind_json = ?2 WHERE id = ?1",
+                    params![item_id, updated],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Startup crash recovery: retires orphaned live-process rows left behind by a previous crash/exit.
+    pub fn recover_orphaned_runtime_state(&self) -> Result<RecoveryReport> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let retired_subagents = conn.execute(
+            "UPDATE subagents
+             SET status = 'Interrupted', last_action = 'Retired on startup recovery'
+             WHERE status = 'Running' AND id NOT IN ('sub-ui', 'sub-rust')",
+            [],
+        )?;
+        let retired_swarm_workers = conn.execute(
+            "UPDATE swarm_workers
+             SET state = 'stopped'
+             WHERE state = 'working' AND id NOT IN ('sw-glass', 'sw-net', 'sw-qa')",
+            [],
+        )?;
+        let pending_json = serde_json::to_string(&ApprovalDecision::Pending)?;
+        let deny_json = serde_json::to_string(&ApprovalDecision::Deny)?;
+        let now = Utc::now().to_rfc3339();
+        let settled_approvals = conn.execute(
+            "UPDATE approval_requests
+             SET decision_json = ?2, resolved_at = ?3
+             WHERE decision_json = ?1 AND resolved_at IS NULL",
+            params![pending_json, deny_json, now],
+        )?;
+        Ok(RecoveryReport {
+            retired_subagents,
+            retired_swarm_workers,
+            settled_approvals,
+        })
+    }
+
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.query_row(
@@ -1104,6 +1466,7 @@ impl AthenaStore {
         t4.settle("All 11 tables migrated with bundled SQLite & round-trip tests passing.");
         self.upsert_thread(&t4)?;
 
+        let local_user = default_username();
         // Linked Environments
         self.upsert_environment(&StoredEnvironment {
             id: "env-local".into(),
@@ -1111,7 +1474,7 @@ impl AthenaStore {
             kind: "Local".into(),
             host: "localhost".into(),
             port: 22,
-            user: "seb".into(),
+            user: local_user.clone(),
             tags: vec!["macos".into(), "gpui".into(), "xcode".into(), "simctl".into()],
             online: true,
             cpu_pct: 24.0,
@@ -1126,7 +1489,7 @@ impl AthenaStore {
             kind: "Tailscale".into(),
             host: "100.88.14.21".into(),
             port: 22,
-            user: "seb".into(),
+            user: local_user,
             tags: vec!["macos".into(), "heavy-build".into(), "metal".into()],
             online: true,
             cpu_pct: 12.0,
@@ -1353,5 +1716,89 @@ mod tests {
 
         store.clear_demo_data().unwrap();
         assert!(store.list_projects().unwrap().is_empty());
+    }
+
+    #[test]
+    fn checkpoints_reviews_approvals_and_crash_recovery() {
+        let store = AthenaStore::open_in_memory().unwrap();
+        let mut t = Thread::new(
+            "p1",
+            "Multi-provider test",
+            ModelRef::default_catalog().remove(0),
+            "env-local",
+        );
+        t.permission_mode = PermissionMode::Supervised;
+        t.set_conversation_id_for(ProviderKind::Agy, "agy-conv-1");
+        t.set_conversation_id_for(ProviderKind::ClaudeCode, "claude-conv-2");
+        t.mark_provider_seen_seq(ProviderKind::Agy, 7);
+        store.upsert_thread(&t).unwrap();
+
+        let loaded = store.get_thread(&t.id).unwrap().unwrap();
+        assert_eq!(loaded.permission_mode, PermissionMode::Supervised);
+        assert_eq!(
+            loaded.conversation_id_for(ProviderKind::ClaudeCode).as_deref(),
+            Some("claude-conv-2")
+        );
+        assert_eq!(loaded.last_seen_seq_for(ProviderKind::Agy), 7);
+
+        let cp = StoredCheckpoint {
+            id: "cp-1".into(),
+            thread_id: t.id.clone(),
+            turn_seq: 1,
+            git_ref: "refs/athena/checkpoints/t1/1".into(),
+            cwd: "/tmp/repo".into(),
+            files_changed: vec!["src/main.rs".into()],
+            rolled_back: false,
+            created_at: Utc::now(),
+        };
+        store.upsert_checkpoint(&cp).unwrap();
+        assert_eq!(store.list_checkpoints(&t.id).unwrap().len(), 1);
+        store.mark_checkpoint_rolled_back(&cp.git_ref).unwrap();
+        assert!(store.list_checkpoints(&t.id).unwrap()[0].rolled_back);
+
+        let rc = StoredReviewComment {
+            id: "rc-1".into(),
+            thread_id: t.id.clone(),
+            file_path: "src/lib.rs".into(),
+            start_line: 10,
+            end_line: 15,
+            comment: "Avoid unwrap here".into(),
+            dispatched: false,
+            created_at: Utc::now(),
+        };
+        store.save_review_comment(&rc).unwrap();
+        assert_eq!(store.list_pending_review_comments(&t.id).unwrap().len(), 1);
+        assert_eq!(store.mark_review_comments_dispatched(&t.id).unwrap(), 1);
+        assert!(store.list_pending_review_comments(&t.id).unwrap().is_empty());
+
+        store
+            .upsert_subagent(&StoredSubagent {
+                id: "live-sub-crash".into(),
+                thread_id: t.id.clone(),
+                role: "Auditor".into(),
+                model: "Gemini".into(),
+                env_id: "env-local".into(),
+                status: "Running".into(),
+                progress_pct: 40,
+                last_action: "scanning".into(),
+                elapsed_secs: 5,
+            })
+            .unwrap();
+        store
+            .upsert_approval_request(&StoredApprovalRequest {
+                id: "apr-1".into(),
+                thread_id: t.id.clone(),
+                tool_name: "shell".into(),
+                summary: "rm -rf build".into(),
+                options: vec!["Allow".into(), "Deny".into()],
+                decision: ApprovalDecision::Pending,
+                subagent_role: None,
+                created_at: Utc::now(),
+                resolved_at: None,
+            })
+            .unwrap();
+        let report = store.recover_orphaned_runtime_state().unwrap();
+        assert_eq!(report.retired_subagents, 1);
+        assert_eq!(report.settled_approvals, 1);
     }
 }

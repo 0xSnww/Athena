@@ -165,7 +165,7 @@ impl Render for AthenaWorkspace {
             .on_action(cx.listener(|this, _: &ViewSettings, window, cx| {
                 this.set_center_view(CenterView::Settings, window, cx);
             }))
-            .child(ascii_background_layer(ascii_preset))
+            .child(ascii_background_layer(ascii_preset, self.has_active_work()))
             .child(
                 div()
                     .relative()

@@ -26,7 +26,7 @@ pub fn render_sidebar(
                         this.selected_thread_id = first.id.clone();
                         this.reload_active_thread_items();
                     }
-                    this.refresh_diff_state();
+                    this.refresh_diff_state_async();
                     this.recompute_routing();
                     cx.notify();
                 }),
@@ -180,7 +180,12 @@ pub fn render_sidebar(
                     .justify_between()
                     .text_xs()
                     .child(div().text_color(status_color).child(format!(
-                        "{} · {}",
+                        "{}{} · {}",
+                        if ws.is_thread_running(&t.id) {
+                            "● "
+                        } else {
+                            ""
+                        },
                         t.status.label(),
                         t.active_model.provider.short_tag()
                     )))

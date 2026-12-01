@@ -1,4 +1,6 @@
+pub mod hub;
 pub mod pty;
+pub use hub::*;
 pub use pty::*;
 
 use anyhow::Result;
@@ -125,27 +127,59 @@ pub enum TerminalEvent {
 pub struct CommandRunner;
 
 impl CommandRunner {
+    /// Executes a structured program + argument vector directly via `tokio::process::Command`
+    /// without going through `sh -lc`. Prevents shell injection and argument-quoting bugs
+    /// (e.g. for remote SSH / Tailscale invocations).
+    pub fn spawn_program(
+        program: impl Into<String>,
+        args: Vec<String>,
+        cwd: impl AsRef<Path>,
+    ) -> mpsc::UnboundedReceiver<TerminalEvent> {
+        let program_str = program.into();
+        let display_cmd = if args.is_empty() {
+            program_str.clone()
+        } else {
+            format!("{program_str} {}", args.join(" "))
+        };
+        let cwd_buf = cwd.as_ref().to_path_buf();
+
+        let mut cmd = Command::new(&program_str);
+        cmd.args(&args)
+            .current_dir(&cwd_buf)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        Self::spawn_child_streaming(cmd, display_cmd)
+    }
+
     pub fn spawn_command(
         command: impl Into<String>,
         cwd: impl AsRef<Path>,
     ) -> mpsc::UnboundedReceiver<TerminalEvent> {
         let cmd_str = command.into();
         let cwd_buf = cwd.as_ref().to_path_buf();
+
+        let mut cmd = Command::new("sh");
+        cmd.arg("-lc")
+            .arg(&cmd_str)
+            .current_dir(&cwd_buf)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        Self::spawn_child_streaming(cmd, cmd_str)
+    }
+
+    fn spawn_child_streaming(
+        mut cmd: Command,
+        display_cmd: String,
+    ) -> mpsc::UnboundedReceiver<TerminalEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
 
         tokio::spawn(async move {
-            let mut parser = BuildProgressParser::new(&cmd_str);
+            let mut parser = BuildProgressParser::new(&display_cmd);
             let _ = tx.send(TerminalEvent::Progress(parser.progress.clone()));
 
-            let child = Command::new("sh")
-                .arg("-lc")
-                .arg(&cmd_str)
-                .current_dir(&cwd_buf)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn();
-
-            let mut child = match child {
+            let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
                     parser.feed_line(&format!("error: failed to spawn command: {e}"));
@@ -261,5 +295,69 @@ mod tests {
         }
         assert!(saw_line);
         assert!(succeeded);
+    }
+
+    #[tokio::test]
+    async fn spawn_program_preserves_arguments_without_shell_splitting_or_injection() {
+        let arg_with_spaces = "hello world  two spaces".to_string();
+        let arg_with_quotes_and_injection =
+            "\"quoted\" 'single' $(echo INJECTED); echo PWNED $HOME".to_string();
+
+        let mut rx = CommandRunner::spawn_program(
+            "printf",
+            vec![
+                "[%s]\n".to_string(),
+                arg_with_spaces.clone(),
+                arg_with_quotes_and_injection.clone(),
+            ],
+            std::env::temp_dir(),
+        );
+
+        let mut lines = Vec::new();
+        let mut exit_code = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                TerminalEvent::Line(l) => lines.push(l),
+                TerminalEvent::Completed {
+                    exit_code: code,
+                    progress,
+                } => {
+                    exit_code = Some(code);
+                    assert_eq!(progress.state, BuildState::Succeeded);
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(exit_code, Some(0));
+        assert_eq!(
+            lines,
+            vec![
+                format!("[{arg_with_spaces}]"),
+                format!("[{arg_with_quotes_and_injection}]"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_program_reports_spawn_failure_cleanly() {
+        let mut rx = CommandRunner::spawn_program(
+            "definitely-not-a-real-athena-binary-xyz",
+            vec![],
+            std::env::temp_dir(),
+        );
+        let mut completed = None;
+        while let Some(ev) = rx.recv().await {
+            if let TerminalEvent::Completed {
+                exit_code,
+                progress,
+            } = ev
+            {
+                completed = Some((exit_code, progress));
+            }
+        }
+        let (code, progress) = completed.expect("must emit Completed event on spawn error");
+        assert_ne!(code, 0);
+        assert_eq!(progress.state, BuildState::Failed);
     }
 }

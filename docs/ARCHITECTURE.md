@@ -4,23 +4,25 @@
 
 ---
 
-## 1. Crate Topology (11-Crate Workspace)
+## 1. Crate Topology (14-Crate Workspace)
 
 ```
 athena/
 ├── crates/
-│   ├── athena-core        # Domain models, context math, ASCII background generator
-│   ├── athena-store       # SQLite persistence (rusqlite bundled) + first-run demo seeder
-│   ├── athena-git         # Per-chat Git worktree lifecycle, branches, diff stats
-│   ├── athena-env         # Linked environments, Easy SSH, Easy Tailscale, Load Balancer
-│   ├── athena-agents      # AgentHarness (agy, claude, codex, direct APIs), Model Switcher, Steer/Queue, Handoff
-│   ├── athena-terminal    # PTY / async command runner + Cargo/npm/xcode/pytest BuildProgressParser
-│   ├── athena-swarm       # Subagent Buddy state machine + AGY Swarm roster + Teamwork Message Board
-│   ├── athena-automation  # 5-field Cron parser, interval/event triggers, AutomationScheduler
-│   ├── athena-browser     # wry WKWebView child embed, Design Mode DOM IPC bridge, xcrun simctl / adb
-│   ├── athena-tui         # Terminal-only Ratatui interface sharing AthenaStore
-│   ├── athena-cli         # Unified `athena` CLI (`tui`, `status`, `worktrees`, `env`, `devices`, `swarm`, `automations`)
-│   └── athena-app         # Flagship Rust + GPUI frosted-glass desktop application
+│   ├── athena-core        # Domain models, PermissionMode, ProviderCapabilities, context math, ASCII generator
+│   ├── athena-store       # SQLite WAL persistence (14 tables: threads, checkpoints, approvals, reviews) + startup crash recovery
+│   ├── athena-git         # Hidden Git ref checkpoints & rollback, 4 diff sources, SharedCheckoutGuard, athena.json/t3.json config
+│   ├── athena-env         # Linked environments, in-process sysinfo telemetry, Easy SSH, Easy Tailscale, Load Balancer
+│   ├── athena-terminal    # Per-thread multi-tab ANSI PTYs (5k scrollback), CommandOutputHub (8 MiB ring), safe spawn_program
+│   ├── athena-agents      # ACP JSON-RPC 2.0 client, persistent Claude/Codex sessions, multi-turn Direct API, budgeted full & delta handoffs, ModelManifest
+│   ├── athena-swarm       # Real cancellation handles (SwarmRunHandle), permission ceilings, parallel @mention board dispatch
+│   ├── athena-automation  # 5-field Cron parser, AutomationScheduler, durable checkpointed WorkflowEngine with ApprovalGate
+│   ├── athena-browser     # Multi-tab wry WKWebView with GPUI-measured bounds, Take Control, Design Mode IPC, simctl / adb
+│   ├── athena-mcp         # Built-in MCP JSON-RPC 2.0 server (10 orchestration tools over stdio & bearer-auth HTTP)
+│   ├── athena-daemon      # Headless Axum HTTP/WebSocket RPC daemon (/ws, /api/rpc, /mcp) + 24/7 automation scheduler
+│   ├── athena-tui         # Terminal-only Ratatui interface with permission cycling, approval resolution & throttled redraws
+│   ├── athena-cli         # Unified `athena` CLI (`tui`, `daemon`, `mcp`, `thread`, `checkpoints`, `status`, `worktrees`, `env`, `devices`, `swarm`, `automations`)
+│   └── athena-app         # Flagship Rust + GPUI frosted-glass desktop app (per-thread concurrent turns + event-driven push UI)
 ```
 
 ```

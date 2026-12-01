@@ -49,8 +49,41 @@ pub fn render_automations(
         .items_center()
         .gap(px(8.0))
         .child(
+            glass_pill_btn(
+                "auto-trig-cycle",
+                format!("Trigger: {}", ws.auto_trigger_kind),
+                true,
+                Some(AthenaTheme::accent_indigo()),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.auto_trigger_kind = match this.auto_trigger_kind.as_str() {
+                    "Cron" => "Interval".into(),
+                    "Interval" => "OnBuildFail".into(),
+                    _ => "Cron".into(),
+                };
+                cx.notify();
+            })),
+        )
+        .child(
+            glass_pill_btn(
+                "auto-act-cycle",
+                format!("Action: {}", ws.auto_action_kind),
+                true,
+                Some(AthenaTheme::accent_cyan()),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.auto_action_kind = match this.auto_action_kind.as_str() {
+                    "RunShellCommand" => "SyncEnvironments".into(),
+                    "SyncEnvironments" => "LaunchSubagent".into(),
+                    "LaunchSubagent" => "AgentPrompt".into(),
+                    _ => "RunShellCommand".into(),
+                };
+                cx.notify();
+            })),
+        )
+        .child(
             div()
-                .w(px(170.0))
+                .w(px(150.0))
                 .px(px(6.0))
                 .rounded(px(8.0))
                 .bg(AthenaTheme::shell_bg())
@@ -64,7 +97,7 @@ pub fn render_automations(
         )
         .child(
             div()
-                .w(px(120.0))
+                .w(px(110.0))
                 .px(px(6.0))
                 .rounded(px(8.0))
                 .bg(AthenaTheme::shell_bg())
@@ -93,7 +126,7 @@ pub fn render_automations(
         .child(
             glass_pill_btn(
                 "create-auto-btn",
-                "+ Add Cron Rule",
+                "+ Add Rule",
                 true,
                 Some(AthenaTheme::accent_cyan()),
             )

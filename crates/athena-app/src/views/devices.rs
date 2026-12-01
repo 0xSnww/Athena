@@ -43,8 +43,7 @@ pub fn render_devices(
                 Some(AthenaTheme::accent_cyan()),
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.devices = DeviceEmulatorManager::list_all();
-                cx.notify();
+                this.scan_devices_async(cx);
             })),
         );
 
@@ -59,6 +58,7 @@ pub fn render_devices(
     for (idx, dev) in ws.devices.iter().enumerate() {
         let udid = dev.id.clone();
         let udid_url = dev.id.clone();
+        let udid_dark = dev.id.clone();
         let udid_shot = dev.id.clone();
         let booted = dev.state.eq_ignore_ascii_case("Booted");
         let platform_tag = match dev.platform {
@@ -128,6 +128,13 @@ pub fn render_devices(
                                         DeviceEmulatorManager::open_url_in_simulator(&udid_url, &url);
                                     this.status_banner = Some(format!("Opened {url} in simulator"));
                                     cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            glass_pill_btn(("dark-dev", idx), "Dark UI", false, None).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_device_appearance(&udid_dark, true, cx);
                                 }),
                             ),
                         )

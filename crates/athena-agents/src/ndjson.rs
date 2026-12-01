@@ -3,7 +3,8 @@ use athena_core::ProviderKind;
 use serde_json::Value;
 
 /// Parses one NDJSON line emitted by `agy --output-format stream-json`,
-/// `claude -p --output-format stream-json --verbose`, or `codex exec --json`.
+/// `claude --print --input-format stream-json --output-format stream-json --verbose`,
+/// or `codex exec --json`.
 /// Gracefully falls back to plain `TextDelta` if a line is non-JSON stdout.
 pub fn parse_stream_json_line(provider: ProviderKind, raw_line: &str) -> Vec<AgentEvent> {
     let trimmed = raw_line.trim();
@@ -56,7 +57,7 @@ pub fn parse_stream_json_line(provider: ProviderKind, raw_line: &str) -> Vec<Age
                                 .to_string();
                             let summary = block
                                 .get("input")
-                                .map(|i| summarize_json(i))
+                                .map(summarize_json)
                                 .unwrap_or_default();
                             events.push(AgentEvent::ToolCall { name, summary });
                         }
@@ -89,6 +90,61 @@ pub fn parse_stream_json_line(provider: ProviderKind, raw_line: &str) -> Vec<Age
                 .map(summarize_json)
                 .unwrap_or_default();
             events.push(AgentEvent::ToolCall { name, summary });
+        }
+        "control_request" | "permission_request" | "approval_request" => {
+            let request = val.get("request").unwrap_or(&val);
+            let request_id = val
+                .get("request_id")
+                .or_else(|| request.get("request_id"))
+                .or_else(|| val.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("perm-req")
+                .to_string();
+            let tool_name = request
+                .get("tool_name")
+                .or_else(|| request.get("tool"))
+                .or_else(|| request.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let summary = request
+                .get("input")
+                .or_else(|| request.get("command"))
+                .map(summarize_json)
+                .or_else(|| {
+                    request
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| tool_name.clone());
+            let options = request
+                .get("options")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|o| {
+                            o.as_str()
+                                .or_else(|| o.get("label").and_then(|l| l.as_str()))
+                                .or_else(|| o.get("name").and_then(|l| l.as_str()))
+                                .map(str::to_string)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| {
+                    vec![
+                        "Allow once".to_string(),
+                        "Allow for session".to_string(),
+                        "Deny".to_string(),
+                    ]
+                });
+            events.push(AgentEvent::ApprovalRequested {
+                request_id,
+                tool_name,
+                summary,
+                options,
+            });
         }
         "result" => {
             if let Some(text) = val.get("result").and_then(|v| v.as_str()) {
@@ -168,8 +224,9 @@ pub fn parse_stream_json_line(provider: ProviderKind, raw_line: &str) -> Vec<Age
 
 fn summarize_json(v: &Value) -> String {
     let raw = v.to_string();
-    if raw.len() > 90 {
-        format!("{}...", &raw[..87])
+    if raw.chars().count() > 90 {
+        let clipped: String = raw.chars().take(87).collect();
+        format!("{clipped}...")
     } else {
         raw
     }
@@ -206,6 +263,20 @@ mod tests {
         assert!(matches!(
             &evs[0],
             AgentEvent::ToolCall { summary, .. } if summary == "cargo test"
+        ));
+    }
+
+    #[test]
+    fn parses_control_permission_requests() {
+        let perm = r#"{"type":"control_request","request_id":"req-9","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf build"}}}"#;
+        let evs = parse_stream_json_line(ProviderKind::ClaudeCode, perm);
+        assert!(matches!(
+            &evs[0],
+            AgentEvent::ApprovalRequested {
+                request_id,
+                tool_name,
+                ..
+            } if request_id == "req-9" && tool_name == "Bash"
         ));
     }
 }

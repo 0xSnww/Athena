@@ -42,7 +42,15 @@ pub fn render_buddy(
                 )
                 .child(status_badge(mood.label(), mood_color)),
         )
-        .child(
+        .child(if matches!(mood, BuddyMood::Idle) {
+            div()
+                .py(px(6.0))
+                .font_family("Menlo")
+                .text_base()
+                .text_color(mood_color)
+                .child(mood.ascii_face(0))
+                .into_any_element()
+        } else {
             div()
                 .py(px(6.0))
                 .font_family("Menlo")
@@ -57,8 +65,9 @@ pub fn render_buddy(
                         let frame = if delta < 0.5 { 0 } else { 1 };
                         el.child(mood.ascii_face(frame))
                     },
-                ),
-        )
+                )
+                .into_any_element()
+        })
         .child(
             div()
                 .text_xs()

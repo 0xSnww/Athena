@@ -11,11 +11,16 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 athena-agents = { path = "../athena-agents" }
+athena-automation = { path = "../athena-automation" }
 athena-browser = { path = "../athena-browser" }
 athena-core = { path = "../athena-core" }
+athena-daemon = { path = "../athena-daemon" }
 athena-env = { path = "../athena-env" }
 athena-git = { path = "../athena-git" }
+athena-mcp = { path = "../athena-mcp" }
 athena-store = { path = "../athena-store" }
 athena-tui = { path = "../athena-tui" }
 clap.workspace = true
 dirs.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

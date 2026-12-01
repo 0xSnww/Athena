@@ -1,3 +1,6 @@
+pub mod workflow;
+pub use workflow::*;
+
 use anyhow::{Result, bail};
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -11,12 +14,69 @@ pub enum TriggerKind {
     Manual,
 }
 
+impl TriggerKind {
+    pub fn from_parts(kind: &str, expr: &str) -> Self {
+        let expr = expr.trim();
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "cron" => Self::Cron(expr.to_string()),
+            "interval" | "intervalsecs" | "interval_secs" => {
+                if let Ok(secs) = expr.parse::<u64>() {
+                    Self::IntervalSecs(secs)
+                } else if let Some(secs) = expr
+                    .strip_suffix('s')
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                {
+                    Self::IntervalSecs(secs)
+                } else if CronSchedule::parse(expr).is_ok() {
+                    Self::Cron(expr.to_string())
+                } else {
+                    Self::IntervalSecs(60)
+                }
+            }
+            "ongitevent" | "on_git_event" | "gitevent" | "git_event" => {
+                Self::OnGitEvent(expr.to_string())
+            }
+            "onbuildfail" | "on_build_fail" | "buildfail" | "build_fail" => Self::OnBuildFail,
+            _ => Self::Manual,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AutomationAction {
     RunAgentPrompt { prompt: String },
+    AgentPrompt { prompt: String },
     RunShellCommand { command: String },
     LaunchSwarm { brief: String },
+    LaunchSubagent { brief: String },
     SyncEnvironments,
+}
+
+impl AutomationAction {
+    pub fn from_parts(kind: &str, payload: &str) -> Self {
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "runshellcommand" | "run_shell_command" | "shell" | "shellcommand"
+            | "shell_command" => Self::RunShellCommand {
+                command: payload.to_string(),
+            },
+            "syncenvironments" | "sync_environments" | "sync" => Self::SyncEnvironments,
+            "launchsubagent" | "launch_subagent" | "subagent" => Self::LaunchSubagent {
+                brief: payload.to_string(),
+            },
+            "launchswarm" | "launch_swarm" | "swarm" => Self::LaunchSwarm {
+                brief: payload.to_string(),
+            },
+            "runagentprompt" | "run_agent_prompt" => Self::RunAgentPrompt {
+                prompt: payload.to_string(),
+            },
+            "agentprompt" | "agent_prompt" | "prompt" => Self::AgentPrompt {
+                prompt: payload.to_string(),
+            },
+            _ => Self::AgentPrompt {
+                prompt: payload.to_string(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,5 +220,72 @@ mod tests {
             last_run_at: Some(Utc::now() - chrono::Duration::seconds(400)),
         };
         assert!(AutomationScheduler::is_due(&rule, Utc::now()));
+    }
+
+    #[test]
+    fn trigger_kind_from_parts_parses_all_variants() {
+        assert_eq!(
+            TriggerKind::from_parts("Cron", "0 2 * * *"),
+            TriggerKind::Cron("0 2 * * *".into())
+        );
+        assert_eq!(
+            TriggerKind::from_parts("Interval", "300"),
+            TriggerKind::IntervalSecs(300)
+        );
+        assert_eq!(
+            TriggerKind::from_parts("Interval", "45s"),
+            TriggerKind::IntervalSecs(45)
+        );
+        assert_eq!(
+            TriggerKind::from_parts("Interval", "*/5 * * * *"),
+            TriggerKind::Cron("*/5 * * * *".into())
+        );
+        assert_eq!(
+            TriggerKind::from_parts("OnGitEvent", "push:main"),
+            TriggerKind::OnGitEvent("push:main".into())
+        );
+        assert_eq!(
+            TriggerKind::from_parts("OnBuildFail", "event:build_fail"),
+            TriggerKind::OnBuildFail
+        );
+        assert_eq!(TriggerKind::from_parts("Manual", ""), TriggerKind::Manual);
+    }
+
+    #[test]
+    fn automation_action_from_parts_parses_all_variants() {
+        assert_eq!(
+            AutomationAction::from_parts("RunShellCommand", "cargo test --workspace"),
+            AutomationAction::RunShellCommand {
+                command: "cargo test --workspace".into()
+            }
+        );
+        assert_eq!(
+            AutomationAction::from_parts("SyncEnvironments", "tailscale status --json"),
+            AutomationAction::SyncEnvironments
+        );
+        assert_eq!(
+            AutomationAction::from_parts("LaunchSubagent", "Inspect compiler diagnostic"),
+            AutomationAction::LaunchSubagent {
+                brief: "Inspect compiler diagnostic".into()
+            }
+        );
+        assert_eq!(
+            AutomationAction::from_parts("LaunchSwarm", "Migrate UI views"),
+            AutomationAction::LaunchSwarm {
+                brief: "Migrate UI views".into()
+            }
+        );
+        assert_eq!(
+            AutomationAction::from_parts("AgentPrompt", "Summarize daily PRs"),
+            AutomationAction::AgentPrompt {
+                prompt: "Summarize daily PRs".into()
+            }
+        );
+        assert_eq!(
+            AutomationAction::from_parts("RunAgentPrompt", "Check regressions"),
+            AutomationAction::RunAgentPrompt {
+                prompt: "Check regressions".into()
+            }
+        );
     }
 }

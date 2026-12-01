@@ -85,10 +85,10 @@ impl DeviceEmulatorManager {
             .args(["simctl", "shutdown", udid])
             .output()?;
         if !out.status.success() {
-            bail!(
-                "simctl shutdown failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !err.contains("Shutdown") {
+                bail!("simctl shutdown failed: {err}");
+            }
         }
         Ok(())
     }
@@ -100,6 +100,20 @@ impl DeviceEmulatorManager {
         if !out.status.success() {
             bail!(
                 "simctl openurl failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Ok(())
+    }
+
+    pub fn set_ios_appearance(udid: &str, dark: bool) -> Result<()> {
+        let mode = ios_appearance_arg(dark);
+        let out = Command::new("xcrun")
+            .args(["simctl", "ui", udid, "appearance", mode])
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "simctl ui appearance failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
         }
@@ -165,9 +179,19 @@ pub fn parse_simctl_devices_json(raw: &str) -> Result<Vec<EmulatorDevice>> {
     Ok(devices)
 }
 
+fn ios_appearance_arg(dark: bool) -> &'static str {
+    if dark { "dark" } else { "light" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ios_appearance_arg_maps_dark_and_light() {
+        assert_eq!(ios_appearance_arg(true), "dark");
+        assert_eq!(ios_appearance_arg(false), "light");
+    }
 
     #[test]
     fn parses_simctl_json_output() {

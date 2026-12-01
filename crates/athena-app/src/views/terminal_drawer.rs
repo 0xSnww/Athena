@@ -1,12 +1,47 @@
 use crate::state::{AthenaWorkspace, TerminalTab};
 use crate::theme::AthenaTheme;
-use crate::widgets::{glass_meter_bar, glass_pill_btn, status_badge};
+use crate::widgets::{glass_meter_bar, glass_pill_btn, square_icon_btn, status_badge};
 use athena_core::BuildState;
+use athena_terminal::TerminalColor;
 use gpui_kit::component::input::Input;
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window, div,
-    px,
+    AnyElement, Context, Hsla, IntoElement, ParentElement, Rgba, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
+
+fn terminal_color_to_hsla(color: TerminalColor, fallback: Hsla) -> Hsla {
+    match color {
+        TerminalColor::Default => fallback,
+        TerminalColor::Rgb(r, g, b) => Rgba {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a: 1.0,
+        }
+        .into(),
+        TerminalColor::Indexed(idx) => {
+            let rgb = match idx {
+                0 => (0x24, 0x28, 0x3b),
+                1 | 9 => (0xf7, 0x76, 0x8e),
+                2 | 10 => (0x9e, 0xce, 0x6a),
+                3 | 11 => (0xe0, 0xaf, 0x68),
+                4 | 12 => (0x7a, 0xa2, 0xf7),
+                5 | 13 => (0xbb, 0x9a, 0xf7),
+                6 | 14 => (0x7d, 0xcf, 0xff),
+                7 | 15 => (0xc0, 0xca, 0xf5),
+                8 => (0x56, 0x5f, 0x89),
+                _ => return fallback,
+            };
+            Rgba {
+                r: rgb.0 as f32 / 255.0,
+                g: rgb.1 as f32 / 255.0,
+                b: rgb.2 as f32 / 255.0,
+                a: 1.0,
+            }
+            .into()
+        }
+    }
+}
 
 pub fn render_terminal_drawer(
     ws: &AthenaWorkspace,
@@ -34,43 +69,99 @@ pub fn render_terminal_drawer(
         None
     };
 
-    let body_text = match ws.terminal_tab {
+    // Per-thread multi-tab PTY tabs
+    let pty_tabs = ws.active_thread_pty_tabs();
+    let mut tab_strip = div().flex().items_center().gap(px(4.0));
+    for (idx, tab) in pty_tabs.iter().enumerate() {
+        let tid_sel = tab.id.clone();
+        let tid_close = tab.id.clone();
+        let active = ws.terminal_tab == TerminalTab::InteractivePty
+            && ws.active_pty_tab_id.as_deref() == Some(tab.id.as_str());
+        tab_strip = tab_strip
+            .child(
+                glass_pill_btn(
+                    ("pty-tab", idx),
+                    tab.title.clone(),
+                    active,
+                    Some(AthenaTheme::accent_cyan()),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.terminal_tab = TerminalTab::InteractivePty;
+                    this.active_pty_tab_id = Some(tid_sel.clone());
+                    cx.notify();
+                })),
+            )
+            .children((pty_tabs.len() > 1).then(|| {
+                square_icon_btn(("pty-close", idx), "×", false, 18.0).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.close_pty_tab(&tid_close, cx);
+                    },
+                ))
+            }));
+    }
+    tab_strip = tab_strip.child(
+        square_icon_btn("pty-add-tab", "+", false, 20.0).on_click(cx.listener(|this, _, _, cx| {
+            this.spawn_new_pty_tab(cx);
+        })),
+    );
+
+    // Rich ANSI-colored PTY screen or CommandOutputHub build log
+    let body_view = match ws.terminal_tab {
         TerminalTab::InteractivePty => {
-            if let Some(pty) = &ws.pty_session {
-                let lines = pty.screen_lines();
-                let non_empty: Vec<String> = lines
+            if let Some(pty) = ws.active_pty_session() {
+                let styled_rows = pty.screen_styled_rows();
+                let visible: Vec<_> = styled_rows
                     .into_iter()
                     .rev()
-                    .skip_while(|l| l.trim().is_empty())
+                    .skip_while(|r| r.iter().all(|s| s.text.trim().is_empty()))
                     .take(10)
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
                     .collect();
-                if non_empty.is_empty() {
-                    "Interactive VT100 shell ready. Type below and press Enter.".into()
+
+                if visible.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(AthenaTheme::text_muted())
+                        .child("Interactive ANSI VT100 shell ready (5k scrollback). Type below and press Enter.")
+                        .into_any_element()
                 } else {
-                    non_empty.join("\n")
+                    let mut col = div().flex().flex_col().gap(px(1.0));
+                    for row in visible {
+                        let mut line_el = div().flex().flex_row().whitespace_nowrap();
+                        for span in row {
+                            let fg =
+                                terminal_color_to_hsla(span.fg, AthenaTheme::text_secondary());
+                            let mut s = div().text_color(fg).child(span.text);
+                            if !matches!(span.bg, TerminalColor::Default) {
+                                s = s.bg(terminal_color_to_hsla(span.bg, AthenaTheme::shell_bg()));
+                            }
+                            line_el = line_el.child(s);
+                        }
+                        col = col.child(line_el);
+                    }
+                    col.into_any_element()
                 }
             } else {
-                "Interactive PTY unavailable on this host.".into()
+                div()
+                    .text_xs()
+                    .text_color(AthenaTheme::text_muted())
+                    .child("Interactive PTY unavailable on this host.")
+                    .into_any_element()
             }
         }
-        TerminalTab::BuildProgress => ws
-            .terminal_lines
-            .iter()
-            .rev()
-            .take(8)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n"),
+        TerminalTab::BuildProgress => {
+            let text = ws.build_output_lines(10).join("\n");
+            div()
+                .text_color(AthenaTheme::text_secondary())
+                .child(text)
+                .into_any_element()
+        }
     };
 
     div()
-        .h(px(215.0))
+        .h(px(225.0))
         .w_full()
         .bg(AthenaTheme::panel_bg())
         .border_t_1()
@@ -91,18 +182,7 @@ pub fn render_terminal_drawer(
                         .items_center()
                         .gap(px(6.0))
                         .child(status_badge("TERMINAL", AthenaTheme::accent_cyan()))
-                        .child(
-                            glass_pill_btn(
-                                "tab-pty",
-                                "Interactive PTY",
-                                ws.terminal_tab == TerminalTab::InteractivePty,
-                                Some(AthenaTheme::accent_cyan()),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.terminal_tab = TerminalTab::InteractivePty;
-                                cx.notify();
-                            })),
-                        )
+                        .child(tab_strip)
                         .child(
                             glass_pill_btn(
                                 "tab-build",
@@ -143,7 +223,7 @@ pub fn render_terminal_drawer(
                                 Some(AthenaTheme::status_rose()),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(pty) = &this.pty_session {
+                                if let Some(pty) = this.active_pty_session() {
                                     let _ = pty.send_ctrl_c();
                                 }
                                 cx.notify();
@@ -152,7 +232,7 @@ pub fn render_terminal_drawer(
                         .child(
                             glass_pill_btn("pty-clear", "Clear", false, None).on_click(
                                 cx.listener(|this, _, _, cx| {
-                                    if let Some(pty) = &this.pty_session {
+                                    if let Some(pty) = this.active_pty_session() {
                                         let _ = pty.clear_screen();
                                     }
                                     cx.notify();
@@ -181,8 +261,7 @@ pub fn render_terminal_drawer(
                 .overflow_hidden()
                 .font_family("Menlo")
                 .text_xs()
-                .text_color(AthenaTheme::text_secondary())
-                .child(body_text),
+                .child(body_view),
         )
         .child(
             div()
