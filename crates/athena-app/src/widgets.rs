@@ -5,16 +5,16 @@ use gpui_kit::{
     Div, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div, px,
 };
 
-/// Frosted glass container card with 1px specular border and rounded corners.
+/// Matte obsidian floating card with whisper-thin 1px hairline border (`14px` radius).
 pub fn glass_card() -> Div {
     div()
         .bg(AthenaTheme::card_bg())
         .border_1()
         .border_color(AthenaTheme::border_hairline())
-        .rounded(px(10.0))
+        .rounded(px(14.0))
 }
 
-/// Square button with rounded corners (`8px` radius), subtle glass fill, and smooth hover state.
+/// Quiet frameless square icon button (`8px` radius) that softly lights up on hover/active.
 pub fn square_icon_btn(
     id: impl Into<gpui_kit::ElementId>,
     glyph: impl Into<SharedString>,
@@ -24,17 +24,12 @@ pub fn square_icon_btn(
     let bg = if active {
         AthenaTheme::glass_button_active()
     } else {
-        AthenaTheme::glass_button_bg()
-    };
-    let border = if active {
-        AthenaTheme::border_focus()
-    } else {
-        AthenaTheme::border_hairline()
+        AthenaTheme::shell_bg().opacity(0.0)
     };
     let fg = if active {
-        AthenaTheme::accent_cyan()
+        AthenaTheme::text_primary()
     } else {
-        AthenaTheme::text_secondary()
+        AthenaTheme::text_muted()
     };
 
     div()
@@ -43,23 +38,20 @@ pub fn square_icon_btn(
         .h(px(size_px))
         .rounded(px(8.0))
         .bg(bg)
-        .border_1()
-        .border_color(border)
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_sm()
+        .text_xs()
         .text_color(fg)
         .hover(|s| {
             s.bg(AthenaTheme::glass_button_hover())
-                .border_color(AthenaTheme::border_specular())
                 .text_color(AthenaTheme::text_primary())
         })
         .child(glyph.into())
 }
 
-/// Square rounded-corner button (`8px` radius) displaying a crisp Lucide SVG vector icon.
+/// Quiet frameless Lucide vector icon button (`8px` radius, monochrome chrome).
 pub fn square_lucide_btn(
     id: impl Into<gpui_kit::ElementId>,
     icon: IconName,
@@ -69,17 +61,12 @@ pub fn square_lucide_btn(
     let bg = if active {
         AthenaTheme::glass_button_active()
     } else {
-        AthenaTheme::glass_button_bg()
-    };
-    let border = if active {
-        AthenaTheme::border_focus()
-    } else {
-        AthenaTheme::border_hairline()
+        AthenaTheme::shell_bg().opacity(0.0)
     };
     let fg = if active {
-        AthenaTheme::accent_cyan()
+        AthenaTheme::text_primary()
     } else {
-        AthenaTheme::text_secondary()
+        AthenaTheme::text_muted()
     };
 
     div()
@@ -88,50 +75,50 @@ pub fn square_lucide_btn(
         .h(px(size_px))
         .rounded(px(8.0))
         .bg(bg)
-        .border_1()
-        .border_color(border)
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_size(px(16.0))
+        .text_size(px(15.0))
         .text_color(fg)
         .hover(|s| {
             s.bg(AthenaTheme::glass_button_hover())
-                .border_color(AthenaTheme::border_specular())
                 .text_color(AthenaTheme::text_primary())
         })
         .child(icon)
 }
 
-/// Rounded-square action button with text label.
+/// Clean neutral action pill (monochrome obsidian style — no neon outlines).
 pub fn glass_pill_btn(
     id: impl Into<gpui_kit::ElementId>,
     label: impl Into<SharedString>,
     active: bool,
     accent: Option<Hsla>,
 ) -> Stateful<Div> {
-    let accent_color = accent.unwrap_or_else(AthenaTheme::accent_cyan);
-    let bg = if active {
-        accent_color.opacity(0.20)
+    let (bg, border, fg) = if active {
+        (
+            AthenaTheme::glass_button_active(),
+            AthenaTheme::border_specular(),
+            AthenaTheme::text_primary(),
+        )
     } else {
-        AthenaTheme::glass_button_bg()
+        (
+            AthenaTheme::glass_button_bg(),
+            AthenaTheme::border_hairline(),
+            AthenaTheme::text_secondary(),
+        )
     };
-    let border = if active {
-        accent_color.opacity(0.60)
+
+    let dot = if active {
+        accent.map(|c| div().w(px(6.0)).h(px(6.0)).rounded_full().bg(c))
     } else {
-        AthenaTheme::border_hairline()
-    };
-    let fg = if active {
-        accent_color
-    } else {
-        AthenaTheme::text_secondary()
+        None
     };
 
     div()
         .id(id)
         .px(px(10.0))
-        .h(px(28.0))
+        .h(px(27.0))
         .rounded(px(8.0))
         .bg(bg)
         .border_1()
@@ -139,7 +126,7 @@ pub fn glass_pill_btn(
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(5.0))
+        .gap(px(6.0))
         .cursor_pointer()
         .text_xs()
         .text_color(fg)
@@ -148,42 +135,93 @@ pub fn glass_pill_btn(
                 .border_color(AthenaTheme::border_specular())
                 .text_color(AthenaTheme::text_primary())
         })
+        .children(dot)
         .child(label.into())
 }
 
-/// Compact rounded badge.
+/// Borderless quiet metadata trigger used beneath the composer (`⛨ Full access`, `⌥ main`, `This Mac`).
+pub fn ghost_meta_btn(
+    id: impl Into<gpui_kit::ElementId>,
+    label: impl Into<SharedString>,
+    dot_color: Option<Hsla>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(7.0))
+        .h(px(24.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .cursor_pointer()
+        .text_xs()
+        .text_color(AthenaTheme::text_muted())
+        .hover(|s| {
+            s.bg(AthenaTheme::glass_button_bg())
+                .text_color(AthenaTheme::text_primary())
+        })
+        .children(dot_color.map(|c| div().w(px(6.0)).h(px(6.0)).rounded_full().bg(c)))
+        .child(label.into())
+}
+
+/// High-contrast solid white circular button (Send / Stop) matching Shipspace & Grok Build.
+pub fn primary_circle_btn(
+    id: impl Into<gpui_kit::ElementId>,
+    glyph: impl Into<SharedString>,
+    size_px: f32,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(size_px))
+        .h(px(size_px))
+        .rounded_full()
+        .bg(AthenaTheme::cta_primary_bg())
+        .text_color(AthenaTheme::cta_primary_fg())
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_xs()
+        .hover(|s| s.opacity(0.86))
+        .child(glyph.into())
+}
+
+/// Whisper-quiet status chip with a tiny colored indicator dot instead of neon boxes.
 pub fn status_badge(label: impl Into<SharedString>, color: Hsla) -> Div {
     div()
         .px(px(7.0))
         .py(px(2.0))
         .rounded(px(6.0))
-        .bg(color.opacity(0.16))
+        .bg(AthenaTheme::glass_button_bg())
         .border_1()
-        .border_color(color.opacity(0.40))
+        .border_color(AthenaTheme::border_hairline())
+        .flex()
+        .items_center()
+        .gap(px(5.0))
         .text_xs()
-        .text_color(color)
+        .text_color(AthenaTheme::text_secondary())
+        .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(color))
         .child(label.into())
 }
 
-/// Visual Context Circle ring + percentage label.
+/// Minimal circular Context ring + percentage matching Grok Build & Shipspace (`16%` / `42%`).
 pub fn context_circle(metrics: &ContextMetrics, compact: bool) -> Div {
     let pct = metrics.percentage();
     let color = AthenaTheme::context_color(metrics.severity());
-    let ring_size = if compact { 18.0 } else { 24.0 };
-    let core_size = ((pct as f32 / 100.0) * (ring_size - 8.0)).max(4.0);
+    let ring_size = if compact { 14.0 } else { 16.0 };
+    let core_size = ((pct as f32 / 100.0) * (ring_size - 6.0)).max(3.0);
 
     div()
         .flex()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(5.0))
         .child(
             div()
                 .w(px(ring_size))
                 .h(px(ring_size))
                 .rounded_full()
-                .border_2()
-                .border_color(color)
-                .bg(color.opacity(0.14))
+                .border_1()
+                .border_color(color.opacity(0.65))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -198,12 +236,12 @@ pub fn context_circle(metrics: &ContextMetrics, compact: bool) -> Div {
         .child(
             div()
                 .text_xs()
-                .text_color(color)
+                .text_color(AthenaTheme::text_muted())
                 .child(format!("{pct}%")),
         )
 }
 
-/// Sleek glass horizontal usage/progress meter.
+/// Clean ultra-thin horizontal progress / usage meter.
 pub fn glass_meter_bar(
     label: impl Into<SharedString>,
     pct: f32,
@@ -235,7 +273,7 @@ pub fn glass_meter_bar(
         .child(
             div()
                 .w_full()
-                .h(px(5.0))
+                .h(px(3.0))
                 .rounded_full()
                 .bg(AthenaTheme::glass_button_bg())
                 .overflow_hidden()
@@ -244,7 +282,7 @@ pub fn glass_meter_bar(
                         .h_full()
                         .w(gpui_kit::relative(clamped / 100.0))
                         .rounded_full()
-                        .bg(color),
+                        .bg(color.opacity(0.85)),
                 ),
         )
 }

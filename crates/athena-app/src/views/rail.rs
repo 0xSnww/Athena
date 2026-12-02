@@ -7,6 +7,7 @@ use gpui_kit::{
     div, px,
 };
 
+/// Compact monochrome header navigation & utility icon strip (replaces the old bulky 54px boxed left rail).
 pub fn render_rail(
     ws: &AthenaWorkspace,
     _window: &mut Window,
@@ -23,20 +24,13 @@ pub fn render_rail(
         (CenterView::Automations, IconName::Clock),
     ];
 
-    let mut top_col = div().flex().flex_col().items_center().gap(px(8.0));
-    top_col = top_col.child(
-        square_lucide_btn("rail-cmdk", IconName::Search, ws.command_palette_open, 34.0)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.command_palette_open = !this.command_palette_open;
-                cx.notify();
-            })),
-    );
+    let mut strip = div().flex().items_center().gap(px(2.0));
 
     for (idx, (view, icon)) in nav_items.iter().enumerate() {
         let target = *view;
         let active = ws.center_view == target;
-        top_col = top_col.child(
-            square_lucide_btn(("rail-nav", idx), *icon, active, 34.0).on_click(cx.listener(
+        strip = strip.child(
+            square_lucide_btn(("hdr-nav", idx), *icon, active, 28.0).on_click(cx.listener(
                 move |this, _, window, cx| {
                     this.set_center_view(target, window, cx);
                 },
@@ -44,30 +38,20 @@ pub fn render_rail(
         );
     }
 
-    let bottom_col = div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(8.0))
+    strip
         .child(
-            square_lucide_btn(
-                "rail-ascii",
-                IconName::Moon,
-                !matches!(ws.ascii_preset, athena_core::AsciiPreset::Off),
-                34.0,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                let next = this.ascii_preset.next();
-                this.set_ascii_preset(next, cx);
-                this.status_banner = Some(format!("ASCII backdrop: {}", next.label()));
-            })),
+            div()
+                .w(px(1.0))
+                .h(px(14.0))
+                .mx(px(4.0))
+                .bg(AthenaTheme::border_hairline()),
         )
         .child(
             square_lucide_btn(
-                "rail-term",
+                "hdr-term",
                 IconName::Terminal,
                 ws.show_terminal_drawer,
-                34.0,
+                28.0,
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.show_terminal_drawer = !this.show_terminal_drawer;
@@ -75,7 +59,7 @@ pub fn render_rail(
             })),
         )
         .child(
-            square_lucide_btn("rail-buddy", IconName::Bot, ws.show_buddy, 34.0).on_click(
+            square_lucide_btn("hdr-buddy", IconName::Bot, ws.show_buddy, 28.0).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.show_buddy = !this.show_buddy;
                     cx.notify();
@@ -84,29 +68,26 @@ pub fn render_rail(
         )
         .child(
             square_lucide_btn(
-                "rail-settings",
+                "hdr-ascii",
+                IconName::Moon,
+                !matches!(ws.ascii_preset, athena_core::AsciiPreset::Off),
+                28.0,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                let next = this.ascii_preset.next();
+                this.set_ascii_preset(next, cx);
+            })),
+        )
+        .child(
+            square_lucide_btn(
+                "hdr-settings",
                 IconName::Settings,
                 ws.center_view == CenterView::Settings,
-                34.0,
+                28.0,
             )
             .on_click(cx.listener(|this, _, window, cx| {
                 this.set_center_view(CenterView::Settings, window, cx);
             })),
-        );
-
-    div()
-        .w(px(54.0))
-        .h_full()
-        .bg(AthenaTheme::rail_bg())
-        .border_r_1()
-        .border_color(AthenaTheme::border_hairline())
-        .pt(px(12.0))
-        .pb(px(12.0))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_between()
-        .child(top_col)
-        .child(bottom_col)
+        )
         .into_any_element()
 }

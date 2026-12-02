@@ -1,7 +1,8 @@
-use crate::state::{AthenaWorkspace, ThreadFilter};
+use crate::state::{AthenaWorkspace, CenterView, ThreadFilter};
 use crate::theme::AthenaTheme;
-use crate::widgets::{context_circle, glass_card, glass_meter_bar, glass_pill_btn, square_icon_btn};
+use crate::widgets::{glass_card, square_icon_btn, square_lucide_btn};
 use athena_core::ThreadStatus;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
@@ -13,88 +14,142 @@ pub fn render_sidebar(
     _window: &mut Window,
     cx: &mut Context<AthenaWorkspace>,
 ) -> AnyElement {
-    // 1. Project Switcher (Cursor-like organization) + Add Project bar
-    let mut proj_row = div().flex().flex_wrap().gap(px(6.0));
-    for (i, proj) in ws.projects.iter().enumerate() {
-        let pid = proj.id.clone();
-        let active = ws.selected_project_id == pid;
-        proj_row = proj_row.child(
-            glass_pill_btn(("proj-btn", i), proj.name.clone(), active, None).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    this.selected_project_id = pid.clone();
-                    if let Some(first) = this.filtered_threads().first() {
-                        this.selected_thread_id = first.id.clone();
-                        this.reload_active_thread_items();
-                    }
-                    this.refresh_diff_state_async();
-                    this.recompute_routing();
-                    cx.notify();
-                }),
-            ),
-        );
+    // Collapsed mode: floating Shipspace-style minimal dock capsule on the left edge!
+    if !ws.sidebar_expanded {
+        let proj_initial = ws
+            .active_project()
+            .and_then(|p| p.name.chars().next())
+            .unwrap_or('A')
+            .to_ascii_uppercase()
+            .to_string();
+        return div()
+            .pl(px(12.0))
+            .pt(px(8.0))
+            .flex()
+            .flex_col()
+            .items_start()
+            .child(
+                glass_card()
+                    .w(px(42.0))
+                    .py(px(8.0))
+                    .rounded(px(13.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        square_icon_btn("mini-expand", "◧", false, 30.0).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.sidebar_expanded = true;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        div()
+                            .id("mini-proj-badge")
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(px(7.0))
+                            .bg(AthenaTheme::project_tint(0).opacity(0.22))
+                            .border_1()
+                            .border_color(AthenaTheme::project_tint(0).opacity(0.55))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(AthenaTheme::text_primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_expanded = true;
+                                cx.notify();
+                            }))
+                            .child(proj_initial),
+                    )
+                    .child(
+                        square_lucide_btn("mini-new-chat", IconName::MessageSquare, false, 30.0)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.create_new_chat(cx);
+                            })),
+                    ),
+            )
+            .into_any_element();
     }
 
-    let add_proj_row = div()
+    // Expanded Zeron × Grok Build clean left sidebar (`236px`)
+    let nav_row = |id: &'static str, icon: IconName, label: &'static str, shortcut: &'static str| {
+        div()
+            .id(id)
+            .h(px(30.0))
+            .px(px(8.0))
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_xs()
+            .text_color(AthenaTheme::text_secondary())
+            .hover(|s| {
+                s.bg(AthenaTheme::glass_button_hover())
+                    .text_color(AthenaTheme::text_primary())
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .text_color(AthenaTheme::text_muted())
+                            .child(icon),
+                    )
+                    .child(label),
+            )
+            .child(
+                div()
+                    .font_family("Menlo")
+                    .text_size(px(10.0))
+                    .text_color(AthenaTheme::text_muted())
+                    .child(shortcut),
+            )
+    };
+
+    let top_actions = div()
         .flex()
-        .items_center()
-        .gap(px(4.0))
+        .flex_col()
+        .gap(px(2.0))
         .child(
-            div()
-                .flex_1()
-                .px(px(6.0))
-                .rounded(px(7.0))
-                .bg(AthenaTheme::shell_bg())
-                .border_1()
-                .border_color(AthenaTheme::border_hairline())
-                .child(
-                    Input::new(&ws.project_path_input)
-                        .appearance(false)
-                        .bordered(false),
-                ),
+            nav_row("sb-new-chat", IconName::Plus, "New chat", "⌘N").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.create_new_chat(cx);
+                },
+            )),
         )
         .child(
-            square_icon_btn("add-proj-btn", "+", false, 26.0).on_click(cx.listener(
+            nav_row("sb-search", IconName::Search, "Search", "⌘K").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.command_palette_open = !this.command_palette_open;
+                    cx.notify();
+                },
+            )),
+        )
+        .child(
+            nav_row("sb-prs", IconName::FileDiff, "Changes & PRs", "⌘2").on_click(cx.listener(
                 |this, _, window, cx| {
-                    this.add_project(window, cx);
+                    this.set_center_view(CenterView::Diff, window, cx);
+                },
+            )),
+        )
+        .child(
+            nav_row("sb-autos", IconName::Clock, "Automations", "⌘8").on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.set_center_view(CenterView::Automations, window, cx);
                 },
             )),
         );
 
-    // 2. + New Chat & New Worktree toggle
-    let new_chat_controls = div()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .child(
-            glass_pill_btn(
-                "new-chat-btn",
-                "+ New Chat",
-                true,
-                Some(AthenaTheme::accent_cyan()),
-            )
-            .flex_1()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.create_new_chat(cx);
-            })),
-        )
-        .child(
-            glass_pill_btn(
-                "toggle-new-wt",
-                if ws.new_chat_with_worktree {
-                    "⌥ WT: ON"
-                } else {
-                    "⌥ WT: OFF"
-                },
-                ws.new_chat_with_worktree,
-                Some(AthenaTheme::accent_indigo()),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.new_chat_with_worktree = !this.new_chat_with_worktree;
-                cx.notify();
-            })),
-        );
-
-    // 3. T3-Code-style Inbox Filter Bar
+    // Subtle filter strip (no loud boxes)
     let filters = [
         ThreadFilter::All,
         ThreadFilter::Active,
@@ -102,219 +157,351 @@ pub fn render_sidebar(
         ThreadFilter::Settled,
         ThreadFilter::Archived,
     ];
-    let mut filter_row = div().flex().flex_wrap().gap(px(4.0));
+    let mut filter_row = div().flex().items_center().gap(px(4.0)).px(px(6.0));
     for (idx, f) in filters.iter().enumerate() {
         let target = *f;
+        let is_active = ws.thread_filter == target;
         filter_row = filter_row.child(
-            glass_pill_btn(("filter", idx), f.label(), ws.thread_filter == target, None).on_click(
-                cx.listener(move |this, _, _, cx| {
+            div()
+                .id(("sb-filter", idx))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .cursor_pointer()
+                .bg(if is_active {
+                    AthenaTheme::glass_button_active()
+                } else {
+                    AthenaTheme::shell_bg().opacity(0.0)
+                })
+                .text_size(px(10.5))
+                .text_color(if is_active {
+                    AthenaTheme::text_primary()
+                } else {
+                    AthenaTheme::text_muted()
+                })
+                .hover(|s| s.text_color(AthenaTheme::text_primary()))
+                .on_click(cx.listener(move |this, _, _, cx| {
                     this.thread_filter = target;
                     cx.notify();
-                }),
-            ),
+                }))
+                .child(f.label()),
         );
     }
 
-    // 4. Thread list
-    let threads = ws.filtered_threads();
-    let mut thread_list = div()
-        .id("sidebar-thread-list")
+    // Grouped Projects -> Threads tree (exact Zeron & Grok Build layout!)
+    let mut tree = div()
+        .id("sidebar-project-tree")
         .flex_1()
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(6.0));
+        .gap(px(10.0));
 
-    for (idx, t) in threads.iter().enumerate() {
-        let tid = t.id.clone();
-        let tid_select = tid.clone();
-        let tid_snooze = tid.clone();
-        let tid_settle = tid.clone();
-        let tid_arch = tid.clone();
-        let selected = ws.selected_thread_id == t.id;
+    for (p_idx, proj) in ws.projects.iter().enumerate() {
+        let pid = proj.id.clone();
+        let tint = AthenaTheme::project_tint(p_idx);
+        let proj_initial = proj
+            .name
+            .chars()
+            .next()
+            .unwrap_or('P')
+            .to_ascii_uppercase()
+            .to_string();
+        let proj_threads: Vec<_> = ws
+            .threads
+            .iter()
+            .filter(|t| {
+                t.project_id == proj.id
+                    && match ws.thread_filter {
+                        ThreadFilter::All => true,
+                        ThreadFilter::Active => matches!(
+                            t.status,
+                            ThreadStatus::Active | ThreadStatus::NeedsAttention
+                        ),
+                        ThreadFilter::Snoozed => matches!(t.status, ThreadStatus::Snoozed { .. }),
+                        ThreadFilter::Settled => matches!(t.status, ThreadStatus::Settled { .. }),
+                        ThreadFilter::Archived => matches!(t.status, ThreadStatus::Archived),
+                    }
+            })
+            .collect();
 
-        let status_color = match &t.status {
-            ThreadStatus::Active => AthenaTheme::status_emerald(),
-            ThreadStatus::NeedsAttention => AthenaTheme::status_amber(),
-            ThreadStatus::Snoozed { .. } => AthenaTheme::accent_indigo(),
-            ThreadStatus::Settled { .. } => AthenaTheme::accent_cyan(),
-            ThreadStatus::Archived => AthenaTheme::text_muted(),
-        };
+        let mut section = div().flex().flex_col().gap(px(2.0)).child(
+            div()
+                .id(("sb-proj-hdr", p_idx))
+                .h(px(26.0))
+                .px(px(6.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .hover(|s| s.bg(AthenaTheme::glass_button_bg()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_project_id = pid.clone();
+                    this.refresh_diff_state_async();
+                    this.recompute_routing();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded(px(4.0))
+                                .bg(tint.opacity(0.22))
+                                .border_1()
+                                .border_color(tint.opacity(0.5))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(9.0))
+                                .text_color(tint)
+                                .child(proj_initial),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if ws.selected_project_id == proj.id {
+                                    AthenaTheme::text_primary()
+                                } else {
+                                    AthenaTheme::text_secondary()
+                                })
+                                .child(proj.name.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(AthenaTheme::text_muted())
+                        .child(format!("{}", proj_threads.len())),
+                ),
+        );
 
-        let mut card = glass_card()
-            .id(("thread-card", idx))
-            .p(px(9.0))
-            .cursor_pointer();
-        if selected {
-            card = card
-                .border_color(AthenaTheme::border_focus())
-                .bg(AthenaTheme::card_hover());
-        }
-        let card = card
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.select_thread(tid_select.clone(), cx);
-            }))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
+        for (t_idx, t) in proj_threads.iter().enumerate() {
+            let tid = t.id.clone();
+            let tid_snooze = t.id.clone();
+            let tid_settle = t.id.clone();
+            let tid_arch = t.id.clone();
+            let is_archived_or_settled =
+                matches!(t.status, ThreadStatus::Archived | ThreadStatus::Settled { .. });
+            let pid_sel = proj.id.clone();
+            let selected = ws.selected_thread_id == t.id;
+            let running = ws.is_thread_running(&t.id);
+
+            let (dot_color, right_glyph) = if running {
+                (AthenaTheme::status_amber(), "now")
+            } else {
+                match &t.status {
+                    ThreadStatus::Active => (AthenaTheme::text_muted(), "●"),
+                    ThreadStatus::NeedsAttention => (AthenaTheme::status_amber(), "!"),
+                    ThreadStatus::Snoozed { .. } => (AthenaTheme::accent_indigo(), "◷"),
+                    ThreadStatus::Settled { .. } => (AthenaTheme::status_emerald(), "✓"),
+                    ThreadStatus::Archived => (AthenaTheme::text_muted(), "·"),
+                }
+            };
+
+            let right_slot = if selected {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(2.0))
                     .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(AthenaTheme::text_primary())
-                            .truncate()
-                            .child(t.title.clone()),
+                        square_icon_btn(("sb-snz", p_idx * 1000 + t_idx), "◷", false, 18.0)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.snooze_thread(&tid_snooze, cx);
+                            })),
                     )
-                    .child(context_circle(&t.context, true)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .child(div().text_color(status_color).child(format!(
-                        "{}{} · {}",
-                        if ws.is_thread_running(&t.id) {
-                            "● "
-                        } else {
-                            ""
-                        },
-                        t.status.label(),
-                        t.active_model.provider.short_tag()
-                    )))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                square_icon_btn(("snz", idx), "z", false, 22.0).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.snooze_thread(&tid_snooze, cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                square_icon_btn(("stl", idx), "✓", false, 22.0).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.settle_thread(&tid_settle, cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                square_icon_btn(("arc", idx), "×", false, 22.0).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        if matches!(
-                                            this.threads
-                                                .iter()
-                                                .find(|x| x.id == tid_arch)
-                                                .map(|x| &x.status),
-                                            Some(ThreadStatus::Archived)
-                                        ) {
-                                            this.reopen_thread(&tid_arch, cx);
-                                        } else {
-                                            this.archive_thread(&tid_arch, cx);
-                                        }
-                                    }),
-                                ),
-                            ),
-                    ),
-            );
-
-        let card = if let Some(branch) = &t.worktree_branch {
-            card.child(
+                        square_icon_btn(
+                            ("sb-stl", p_idx * 1000 + t_idx),
+                            if is_archived_or_settled { "↺" } else { "✓" },
+                            false,
+                            18.0,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_archived_or_settled {
+                                this.reopen_thread(&tid_settle, cx);
+                            } else {
+                                this.settle_thread(&tid_settle, cx);
+                            }
+                        })),
+                    )
+                    .child(
+                        square_icon_btn(("sb-arc", p_idx * 1000 + t_idx), "×", false, 18.0)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.archive_thread(&tid_arch, cx);
+                            })),
+                    )
+                    .into_any_element()
+            } else {
                 div()
-                    .text_xs()
-                    .text_color(AthenaTheme::text_muted())
-                    .child(format!("⌥ {branch}")),
-            )
-        } else {
-            card
-        };
+                    .text_size(px(10.0))
+                    .text_color(if running {
+                        AthenaTheme::text_primary()
+                    } else if matches!(t.status, ThreadStatus::Settled { .. }) {
+                        AthenaTheme::status_emerald()
+                    } else {
+                        AthenaTheme::text_muted()
+                    })
+                    .child(right_glyph)
+                    .into_any_element()
+            };
 
-        thread_list = thread_list.child(card);
+            let row = div()
+                .id(("sb-thread", p_idx * 1000 + t_idx))
+                .h(px(30.0))
+                .pl(px(16.0))
+                .pr(px(6.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .bg(if selected {
+                    AthenaTheme::card_hover()
+                } else {
+                    AthenaTheme::shell_bg().opacity(0.0)
+                })
+                .hover(|s| s.bg(AthenaTheme::glass_button_hover()))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.selected_project_id = pid_sel.clone();
+                    this.select_thread(tid.clone(), cx);
+                    if this.center_view != CenterView::Chat {
+                        this.set_center_view(CenterView::Chat, window, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(dot_color),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_xs()
+                                .text_color(if selected {
+                                    AthenaTheme::text_primary()
+                                } else {
+                                    AthenaTheme::text_secondary()
+                                })
+                                .child(t.title.clone()),
+                        ),
+                )
+                .child(right_slot);
+            section = section.child(row);
+        }
+
+        tree = tree.child(section);
     }
 
-    // 5. Usage Meters footer
-    let mut meters_box = glass_card()
-        .p(px(10.0))
+    // Quiet bottom add-repo input + worktree toggle
+    let footer = div()
+        .pt(px(8.0))
+        .border_t_1()
+        .border_color(AthenaTheme::border_hairline())
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .child(
             div()
                 .flex()
                 .items_center()
-                .justify_between()
-                .text_xs()
+                .gap(px(4.0))
                 .child(
                     div()
-                        .text_color(AthenaTheme::text_primary())
-                        .child("USAGE METERS"),
+                        .flex_1()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(7.0))
+                        .bg(AthenaTheme::input_well())
+                        .border_1()
+                        .border_color(AthenaTheme::border_hairline())
+                        .child(
+                            Input::new(&ws.project_path_input)
+                                .appearance(false)
+                                .bordered(false),
+                        ),
                 )
-                .child(div().text_color(AthenaTheme::text_muted()).child(format!(
-                    "{} CLIs",
-                    ws.detected_clis.iter().filter(|c| c.installed).count()
-                ))),
+                .child(
+                    square_icon_btn("sb-add-proj", "+", false, 26.0).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.add_project(window, cx);
+                        },
+                    )),
+                ),
+        )
+        .child(
+            div()
+                .px(px(4.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .id("sb-wt-toggle")
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .text_color(if ws.new_chat_with_worktree {
+                            AthenaTheme::text_secondary()
+                        } else {
+                            AthenaTheme::text_muted()
+                        })
+                        .hover(|s| s.text_color(AthenaTheme::text_primary()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.new_chat_with_worktree = !this.new_chat_with_worktree;
+                            cx.notify();
+                        }))
+                        .child(if ws.new_chat_with_worktree {
+                            "⌥ Worktree per chat: On"
+                        } else {
+                            "⌥ Worktree per chat: Off"
+                        }),
+                ),
         );
 
-    for meter in &ws.usage_meters {
-        let pct = meter.percentage();
-        let color = if pct > 80.0 {
-            AthenaTheme::status_rose()
-        } else if pct > 60.0 {
-            AthenaTheme::status_amber()
-        } else {
-            AthenaTheme::accent_cyan()
-        };
-        meters_box = meters_box.child(glass_meter_bar(
-            meter.label.clone(),
-            pct,
-            format!("{pct:.0}% · ${:.2}", meter.cost_usd),
-            color,
-        ));
-    }
-
     div()
-        .w(px(266.0))
+        .w(px(236.0))
         .h_full()
         .bg(AthenaTheme::sidebar_bg())
         .border_r_1()
         .border_color(AthenaTheme::border_hairline())
-        .p(px(12.0))
+        .px(px(10.0))
+        .py(px(10.0))
         .flex()
         .flex_col()
-        .gap(px(9.0))
+        .gap(px(10.0))
+        .child(top_actions)
         .child(
             div()
+                .pt(px(4.0))
                 .flex()
                 .items_center()
                 .justify_between()
+                .px(px(6.0))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(10.0))
                         .text_color(AthenaTheme::text_muted())
                         .child("PROJECTS"),
-                )
-                .children(ws.active_project().map(|p| {
-                    div()
-                        .text_xs()
-                        .text_color(AthenaTheme::text_muted())
-                        .child(p.default_branch.clone())
-                })),
+                ),
         )
-        .child(proj_row)
-        .child(add_proj_row)
-        .child(new_chat_controls)
         .child(filter_row)
-        .child(thread_list)
-        .child(meters_box)
+        .child(tree)
+        .child(footer)
         .into_any_element()
 }

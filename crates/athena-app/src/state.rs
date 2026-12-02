@@ -163,6 +163,7 @@ pub struct AthenaWorkspace {
     pub center_view: CenterView,
     pub ascii_preset: AsciiPreset,
     pub show_buddy: bool,
+    pub sidebar_expanded: bool,
     pub show_terminal_drawer: bool,
     pub terminal_tab: TerminalTab,
     pub model_picker_open: bool,
@@ -303,10 +304,7 @@ impl AthenaWorkspace {
             .flatten()
             .is_some_and(|v| v == "true");
 
-        let composer_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Message agent... (Enter sends · toggle Steer/Queue)")
-        });
+        let composer_input = cx.new(|cx| InputState::new(window, cx).placeholder("Message..."));
         let browser_url_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("https://localhost:3000");
             s.set_value("https://example.com", window, cx);
@@ -505,6 +503,7 @@ impl AthenaWorkspace {
             center_view: CenterView::Chat,
             ascii_preset: saved_ascii,
             show_buddy: true,
+            sidebar_expanded: true,
             show_terminal_drawer: false,
             terminal_tab: TerminalTab::InteractivePty,
             model_picker_open: false,
@@ -898,6 +897,7 @@ impl AthenaWorkspace {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub fn filtered_threads(&self) -> Vec<&Thread> {
         self.threads
             .iter()
@@ -1157,8 +1157,8 @@ impl AthenaWorkspace {
             if let Some((mx, my, mw, mh)) = self.browser_state.measured_viewport {
                 (mx, my, mw.max(240.0), mh.max(180.0))
             } else {
-                let left_offset = 54.0 + 266.0 + 16.0;
-                let right_offset = if self.show_buddy { 280.0 } else { 0.0 } + 308.0;
+                let left_offset = if self.sidebar_expanded { 248.0 } else { 66.0 };
+                let right_offset = if self.show_buddy { 276.0 } else { 0.0 } + 308.0;
                 let avail_w = (win_w as f64 - left_offset - right_offset).max(320.0);
                 let top_offset = 132.0;
                 let bottom_offset = if self.show_terminal_drawer {

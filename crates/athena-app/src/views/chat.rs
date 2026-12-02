@@ -1,6 +1,9 @@
 use crate::state::{AthenaWorkspace, CenterView};
 use crate::theme::AthenaTheme;
-use crate::widgets::{context_circle, glass_card, glass_meter_bar, glass_pill_btn, status_badge};
+use crate::widgets::{
+    context_circle, ghost_meta_btn, glass_card, glass_pill_btn, primary_circle_btn,
+    square_icon_btn, status_badge,
+};
 use athena_core::{
     ApprovalDecision, BuildState, ChatItemKind, FollowUpMode, PermissionMode, ProviderCapabilities,
 };
@@ -22,196 +25,60 @@ pub fn render_chat(
             .flex_1()
             .h_full()
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
-            .text_color(AthenaTheme::text_secondary())
-            .child("Select or create a chat thread to begin.")
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(AthenaTheme::text_secondary())
+                    .child("Start a new conversation to begin."),
+            )
+            .child(
+                glass_pill_btn("empty-new-chat", "+ New chat", true, None).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.create_new_chat(cx);
+                    },
+                )),
+            )
             .into_any_element();
     };
 
     let thread_id_for_items = thread.id.clone();
     let is_running = ws.active_thread_is_running();
     let caps = ProviderCapabilities::for_provider(thread.active_model.provider);
-    let perm_color = match thread.permission_mode {
+    let perm_dot = match thread.permission_mode {
         PermissionMode::Supervised => AthenaTheme::status_amber(),
         PermissionMode::AutoAcceptEdits => AthenaTheme::accent_indigo(),
         PermissionMode::Auto => AthenaTheme::accent_cyan(),
         PermissionMode::FullAccess => AthenaTheme::status_emerald(),
     };
 
-    let header = glass_card()
-        .p(px(12.0))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(AthenaTheme::text_primary())
-                                .child(thread.title.clone()),
-                        )
-                        .child(status_badge(
-                            thread.status.label(),
-                            AthenaTheme::status_emerald(),
-                        ))
-                        .children((ws.running_thread_count() > 0).then(|| {
-                            status_badge(
-                                format!("{} active", ws.running_thread_count()),
-                                AthenaTheme::accent_cyan(),
-                            )
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_xs()
-                        .text_color(AthenaTheme::text_muted())
-                        .child(format!(
-                            "Branch: {}",
-                            thread.worktree_branch.as_deref().unwrap_or("main")
-                        ))
-                        .child("·")
-                        .child(format!("Env: {}", thread.env_id))
-                        .child("·")
-                        .child(format!("{:?}", caps.protocol)),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(context_circle(&thread.context, false))
-                .child(
-                    glass_pill_btn(
-                        "perm-mode-btn",
-                        format!("⛨ {}", thread.permission_mode.short_label()),
-                        true,
-                        Some(perm_color),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.cycle_permission_mode(cx);
-                    })),
-                )
-                .child(
-                    glass_pill_btn(
-                        "model-switcher-btn",
-                        format!(
-                            "⇄ {} ({})",
-                            thread.active_model.display_name,
-                            thread.active_model.provider.short_tag()
-                        ),
-                        ws.model_picker_open,
-                        Some(AthenaTheme::accent_cyan()),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.model_picker_open = !this.model_picker_open;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    glass_pill_btn(
-                        "handoff-btn",
-                        "↷ Handoff",
-                        false,
-                        Some(AthenaTheme::accent_indigo()),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.trigger_context_handoff(cx);
-                    })),
-                )
-                .child(
-                    glass_pill_btn(
-                        "live-cli-toggle",
-                        if ws.use_live_cli {
-                            "CLI: Live"
-                        } else {
-                            "CLI: Fast"
-                        },
-                        ws.use_live_cli,
-                        Some(AthenaTheme::status_amber()),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_live_cli(cx);
-                    })),
-                ),
-        );
-
-    let model_picker = if ws.model_picker_open {
-        let catalog = ws.model_manifest.models.clone();
-        let mut grid = div().flex().flex_wrap().gap(px(6.0));
-        for (i, m) in catalog.into_iter().enumerate() {
-            let active = m.model_id == thread.active_model.model_id;
-            let label = format!("{} · {}", m.display_name, m.provider.short_tag());
-            let target = m.clone();
-            grid = grid.child(
-                glass_pill_btn(
-                    ("pick-model", i),
-                    label,
-                    active,
-                    Some(AthenaTheme::accent_cyan()),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.switch_model(target.clone(), cx);
-                })),
-            );
-        }
-        Some(
-            div()
-                .bg(AthenaTheme::popover_bg())
-                .border_1()
-                .border_color(AthenaTheme::border_focus())
-                .rounded(px(10.0))
-                .p(px(10.0))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(AthenaTheme::text_secondary())
-                        .child("Swap Model Mid-Thread (preserves per-provider sessions + auto-injects budgeted handoff):"),
-                )
-                .child(grid),
-        )
-    } else {
-        None
-    };
-
-    let mut feed = div()
-        .id("chat-timeline-feed")
-        .flex_1()
-        .overflow_y_scroll()
+    // Centered editorial chat timeline (max 740px — exact Zeron / Grok Build / Shipspace layout)
+    let mut feed_inner = div()
+        .w_full()
+        .max_w(px(740.0))
+        .mx_auto()
+        .py(px(18.0))
+        .px(px(20.0))
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .pr(px(4.0));
+        .gap(px(18.0));
 
     for (item_idx, item) in ws.chat_items.iter().enumerate() {
         match &item.kind {
             ChatItemKind::UserMessage { text } => {
-                feed = feed.child(
-                    div().flex().justify_end().child(
+                feed_inner = feed_inner.child(
+                    div().w_full().flex().justify_end().child(
                         div()
-                            .max_w(px(580.0))
-                            .p(px(11.0))
-                            .rounded(px(10.0))
-                            .bg(AthenaTheme::accent_cyan().opacity(0.14))
+                            .max_w(px(520.0))
+                            .px(px(15.0))
+                            .py(px(11.0))
+                            .rounded(px(15.0))
+                            .bg(AthenaTheme::bubble_bg())
                             .border_1()
-                            .border_color(AthenaTheme::accent_cyan().opacity(0.35))
+                            .border_color(AthenaTheme::border_hairline())
                             .text_sm()
                             .text_color(AthenaTheme::text_primary())
                             .child(text.clone()),
@@ -223,28 +90,24 @@ pub fn render_chat(
                 model_display,
                 tokens,
             } => {
-                feed = feed.child(
-                    glass_card()
-                        .p(px(12.0))
+                // Borderless, cardless editorial prose straight on the obsidian canvas!
+                feed_inner = feed_inner.child(
+                    div()
+                        .w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(7.0))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
+                                .gap(px(6.0))
                                 .text_xs()
-                                .child(
-                                    div()
-                                        .text_color(AthenaTheme::accent_cyan())
-                                        .child(model_display.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(AthenaTheme::text_muted())
-                                        .child(format!("{tokens} tok")),
-                                ),
+                                .text_color(AthenaTheme::text_muted())
+                                .child("›")
+                                .child(model_display.clone())
+                                .child("·")
+                                .child(format!("{tokens} tok")),
                         )
                         .child(
                             div()
@@ -259,22 +122,40 @@ pub fn render_chat(
                 summary,
                 status,
             } => {
-                feed = feed.child(
-                    glass_card()
-                        .p(px(9.0))
-                        .border_color(AthenaTheme::accent_cyan().opacity(0.32))
+                // Quiet single-line tool trace directly on canvas (Grok Build style: `Read file.rs`)
+                let is_ok = status.eq_ignore_ascii_case("done")
+                    || status.eq_ignore_ascii_case("ok")
+                    || status.eq_ignore_ascii_case("completed");
+                feed_inner = feed_inner.child(
+                    div()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(7.0))
+                        .text_xs()
                         .child(
                             div()
-                                .font_family("Menlo")
-                                .text_xs()
-                                .text_color(AthenaTheme::text_secondary())
-                                .child(format!("⚙ {tool_name}({summary})")),
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(if is_ok {
+                                    AthenaTheme::status_emerald()
+                                } else {
+                                    AthenaTheme::text_muted()
+                                }),
                         )
-                        .child(status_badge(status.clone(), AthenaTheme::status_emerald())),
+                        .child(
+                            div()
+                                .text_color(AthenaTheme::text_secondary())
+                                .child(tool_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .font_family("Menlo")
+                                .text_color(AthenaTheme::text_muted())
+                                .child(summary.clone()),
+                        ),
                 );
             }
             ChatItemKind::ApprovalRequest {
@@ -286,7 +167,7 @@ pub fn render_chat(
                 ..
             } => {
                 let is_pending = matches!(decision, ApprovalDecision::Pending);
-                let border_col = if is_pending {
+                let dot_col = if is_pending {
                     AthenaTheme::status_amber()
                 } else {
                     AthenaTheme::status_emerald()
@@ -299,15 +180,19 @@ pub fn render_chat(
                 let rid_d = request_id.clone();
                 let role_prefix = subagent_role
                     .as_ref()
-                    .map(|r| format!("[Subagent: {r}] "))
+                    .map(|r| format!("[{r}] "))
                     .unwrap_or_default();
 
                 let mut card = glass_card()
-                    .p(px(11.0))
-                    .border_color(border_col.opacity(0.55))
+                    .p(px(12.0))
+                    .border_color(if is_pending {
+                        AthenaTheme::status_amber().opacity(0.42)
+                    } else {
+                        AthenaTheme::border_hairline()
+                    })
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
@@ -315,19 +200,33 @@ pub fn render_chat(
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(border_col)
-                                    .child(format!("⛨ APPROVAL REQUEST · {role_prefix}{tool_name}")),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(dot_col),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(AthenaTheme::text_primary())
+                                            .child(format!("{role_prefix}Approval · {tool_name}")),
+                                    ),
                             )
-                            .child(status_badge(decision.label(), border_col)),
+                            .child(status_badge(decision.label(), dot_col)),
                     )
                     .child(
                         div()
                             .font_family("Menlo")
                             .text_xs()
-                            .text_color(AthenaTheme::text_primary())
+                            .text_color(AthenaTheme::text_secondary())
                             .child(summary.clone()),
                     );
+
                 if is_pending {
                     card = card.child(
                         div()
@@ -336,8 +235,8 @@ pub fn render_chat(
                             .gap(px(6.0))
                             .child(
                                 glass_pill_btn(
-                                    ("apr-allow", item_idx),
-                                    "✓ Allow Once",
+                                    ("appr-once", item_idx),
+                                    "Allow once",
                                     true,
                                     Some(AthenaTheme::status_emerald()),
                                 )
@@ -352,10 +251,10 @@ pub fn render_chat(
                             )
                             .child(
                                 glass_pill_btn(
-                                    ("apr-session", item_idx),
-                                    "✓ Allow Session",
+                                    ("appr-sess", item_idx),
+                                    "Allow for session",
                                     false,
-                                    Some(AthenaTheme::accent_cyan()),
+                                    None,
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.resolve_approval(
@@ -368,18 +267,23 @@ pub fn render_chat(
                             )
                             .child(
                                 glass_pill_btn(
-                                    ("apr-deny", item_idx),
-                                    "× Deny",
+                                    ("appr-deny", item_idx),
+                                    "Deny",
                                     false,
                                     Some(AthenaTheme::status_rose()),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.resolve_approval(&tid_d, &rid_d, ApprovalDecision::Deny, cx);
+                                    this.resolve_approval(
+                                        &tid_d,
+                                        &rid_d,
+                                        ApprovalDecision::Deny,
+                                        cx,
+                                    );
                                 })),
                             ),
                     );
                 }
-                feed = feed.child(card);
+                feed_inner = feed_inner.child(card);
             }
             ChatItemKind::Checkpoint {
                 checkpoint_ref,
@@ -387,234 +291,202 @@ pub fn render_chat(
                 files_changed,
                 rolled_back,
             } => {
+                let cp_ref_view = checkpoint_ref.clone();
                 let cp_ref_rb = checkpoint_ref.clone();
-                let cp_ref_diff = checkpoint_ref.clone();
-                let pre_ref = format!(
-                    "refs/athena/checkpoints/{}/pre-{}",
-                    thread_id_for_items, turn_seq
-                );
-                feed = feed.child(
-                    glass_card()
-                        .p(px(10.0))
-                        .border_color(AthenaTheme::accent_indigo().opacity(0.4))
+                let tid_cp = thread_id_for_items.clone();
+                let seq = *turn_seq;
+                let files_label = if files_changed.is_empty() {
+                    "0 files".into()
+                } else {
+                    format!("{} file(s)", files_changed.len())
+                };
+                feed_inner = feed_inner.child(
+                    div()
+                        .py(px(4.0))
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(AthenaTheme::accent_indigo())
-                                        .child(format!(
-                                            "◆ CHECKPOINT (Turn #{turn_seq}) · {} file(s){}",
-                                            files_changed.len(),
-                                            if *rolled_back { " · ROLLED BACK" } else { "" }
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .font_family("Menlo")
-                                        .text_xs()
-                                        .text_color(AthenaTheme::text_muted())
-                                        .child(files_changed.join(", ")),
-                                ),
-                        )
+                        .border_t_1()
+                        .border_color(AthenaTheme::border_hairline())
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
+                                .text_xs()
+                                .text_color(AthenaTheme::text_muted())
+                                .child("◈")
+                                .child(format!("Checkpoint #{seq} · {files_label}"))
+                                .children(rolled_back.then(|| {
+                                    status_badge("Rolled back", AthenaTheme::status_amber())
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
                                 .child(
-                                    glass_pill_btn(
-                                        ("cp-diff", item_idx),
-                                        "Inspect Turn Diff",
-                                        false,
-                                        Some(AthenaTheme::accent_cyan()),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.set_diff_source(
-                                            DiffSource::TurnCheckpoint {
-                                                from_ref: pre_ref.clone(),
-                                                to_ref: cp_ref_diff.clone(),
-                                            },
-                                            cx,
-                                        );
-                                        this.set_center_view(CenterView::Diff, window, cx);
-                                    })),
+                                    ghost_meta_btn(("cp-diff", item_idx), "Inspect diff", None)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let pre = format!(
+                                                "refs/athena/checkpoints/{tid_cp}/pre-{seq}"
+                                            );
+                                            this.set_diff_source(
+                                                DiffSource::TurnCheckpoint {
+                                                    from_ref: pre,
+                                                    to_ref: cp_ref_view.clone(),
+                                                },
+                                                cx,
+                                            );
+                                            this.set_center_view(CenterView::Diff, window, cx);
+                                        })),
                                 )
-                                .child(
-                                    glass_pill_btn(
+                                .children((!*rolled_back).then(|| {
+                                    ghost_meta_btn(
                                         ("cp-rb", item_idx),
                                         "↺ Rollback",
-                                        false,
-                                        Some(AthenaTheme::status_rose()),
+                                        if caps.supports_rollback {
+                                            None
+                                        } else {
+                                            Some(AthenaTheme::text_muted())
+                                        },
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.rollback_to_checkpoint(cp_ref_rb.clone(), cx);
-                                    })),
-                                ),
+                                    }))
+                                })),
                         ),
                 );
             }
             ChatItemKind::ReviewComment {
                 file_path,
                 start_line,
-                end_line,
                 comment,
+                ..
             } => {
-                feed = feed.child(
-                    glass_card()
-                        .p(px(10.0))
-                        .border_color(AthenaTheme::status_amber().opacity(0.45))
+                feed_inner = feed_inner.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(10.0))
+                        .bg(AthenaTheme::glass_button_bg())
+                        .border_1()
+                        .border_color(AthenaTheme::border_hairline())
                         .flex()
-                        .flex_col()
-                        .gap(px(4.0))
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_xs()
                         .child(
                             div()
                                 .font_family("Menlo")
-                                .text_xs()
-                                .text_color(AthenaTheme::status_amber())
-                                .child(format!(
-                                    "✎ REVIEW COMMENT · {file_path}:{start_line}-{end_line}"
-                                )),
+                                .text_color(AthenaTheme::accent_indigo())
+                                .child(format!("{file_path}:{start_line}")),
                         )
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(AthenaTheme::text_primary())
+                                .text_color(AthenaTheme::text_secondary())
                                 .child(comment.clone()),
                         ),
                 );
             }
             ChatItemKind::ModelSwitch {
                 from_model,
-                from_provider,
                 to_model,
-                to_provider,
-                context_carried_pct,
                 note,
+                ..
             } => {
-                feed = feed.child(
+                let label = match note {
+                    Some(n) if !n.is_empty() => format!("{from_model} → {to_model} · {n}"),
+                    _ => format!("Switched to {to_model}"),
+                };
+                feed_inner = feed_inner.child(
                     div()
-                        .my(px(4.0))
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .child(div().flex_1().h(px(1.0)).bg(AthenaTheme::border_specular()))
                         .child(
                             div()
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(8.0))
-                                .bg(AthenaTheme::accent_indigo().opacity(0.16))
-                                .border_1()
-                                .border_color(AthenaTheme::accent_indigo().opacity(0.45))
-                                .text_xs()
-                                .text_color(AthenaTheme::accent_indigo())
-                                .child(format!(
-                                    "⇄ Switched {} ({}) → {} ({}) · {}% ctx{}",
-                                    from_model,
-                                    from_provider.short_tag(),
-                                    to_model,
-                                    to_provider.short_tag(),
-                                    context_carried_pct,
-                                    note.as_ref()
-                                        .map(|n| format!(" · {n}"))
-                                        .unwrap_or_default()
-                                )),
+                                .flex_1()
+                                .h(px(1.0))
+                                .bg(AthenaTheme::border_hairline()),
                         )
-                        .child(div().flex_1().h(px(1.0)).bg(AthenaTheme::border_specular())),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(AthenaTheme::text_muted())
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(1.0))
+                                .bg(AthenaTheme::border_hairline()),
+                        ),
                 );
             }
             ChatItemKind::ContextHandoff { packet } => {
-                feed = feed.child(
+                feed_inner = feed_inner.child(
                     glass_card()
                         .p(px(12.0))
-                        .border_color(AthenaTheme::accent_indigo().opacity(0.48))
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(AthenaTheme::accent_indigo())
-                                        .child(format!(
-                                            "↷ CONTEXT HANDOFF → {}",
-                                            packet.target_model.display_name
-                                        )),
-                                )
-                                .child(status_badge(
-                                    packet
-                                        .worktree_branch
-                                        .clone()
-                                        .unwrap_or_else(|| "main".into()),
-                                    AthenaTheme::accent_cyan(),
+                                .text_xs()
+                                .text_color(AthenaTheme::text_muted())
+                                .child(format!(
+                                    "↷ Context Handoff → {}",
+                                    packet.target_model.display_name
                                 )),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(AthenaTheme::text_secondary())
-                                .child(packet.key_decisions.join(" • ")),
+                                .child(packet.goal.clone()),
                         ),
                 );
             }
             ChatItemKind::TerminalProgress { progress } => {
-                let state_color = match progress.state {
+                let color = match progress.state {
                     BuildState::Running => AthenaTheme::status_amber(),
                     BuildState::Succeeded => AthenaTheme::status_emerald(),
                     BuildState::Failed => AthenaTheme::status_rose(),
                 };
-                feed = feed.child(
-                    glass_card()
-                        .p(px(11.0))
-                        .border_color(state_color.opacity(0.42))
+                feed_inner = feed_inner.child(
+                    div()
                         .flex()
-                        .flex_col()
-                        .gap(px(6.0))
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(9.0))
+                        .bg(AthenaTheme::glass_button_bg())
+                        .border_1()
+                        .border_color(AthenaTheme::border_hairline())
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
+                                .gap(px(7.0))
+                                .text_xs()
+                                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
                                 .child(
                                     div()
-                                        .text_xs()
                                         .font_family("Menlo")
-                                        .text_color(AthenaTheme::text_primary())
-                                        .child(format!("$_ {}", progress.command)),
-                                )
-                                .child(status_badge(format!("{:?}", progress.state), state_color)),
+                                        .text_color(AthenaTheme::text_secondary())
+                                        .child(format!("Ran {}", progress.command)),
+                                ),
                         )
-                        .child(glass_meter_bar(
-                            progress.current_step.clone(),
-                            progress.fraction() * 100.0,
-                            format!(
-                                "{}/{} · {} warn · {} err · {}ms",
-                                progress.completed_steps,
-                                progress.total_steps_est,
-                                progress.warnings,
-                                progress.errors,
-                                progress.elapsed_ms
-                            ),
-                            state_color,
-                        ))
                         .child(
                             div()
-                                .font_family("Menlo")
                                 .text_xs()
                                 .text_color(AthenaTheme::text_muted())
-                                .child(progress.recent_lines.join("\n")),
+                                .child(format!("{}ms", progress.elapsed_ms)),
                         ),
                 );
             }
@@ -624,20 +496,36 @@ pub fn render_chat(
                 summary,
                 ..
             } => {
-                feed = feed.child(
-                    glass_card()
-                        .p(px(10.0))
-                        .border_color(AthenaTheme::accent_cyan().opacity(0.35))
+                // Exact Shipspace inline subagent chip (`Started ◈ Reviewer · summary`)
+                feed_inner = feed_inner.child(
+                    div()
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .gap(px(8.0))
+                        .text_xs()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(AthenaTheme::text_secondary())
-                                .child(format!("◉ Subagent [{role}]: {summary}")),
+                                .text_color(AthenaTheme::text_muted())
+                                .child(status.clone()),
                         )
-                        .child(status_badge(status.clone(), AthenaTheme::accent_cyan())),
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(AthenaTheme::glass_button_bg())
+                                .border_1()
+                                .border_color(AthenaTheme::border_hairline())
+                                .text_color(AthenaTheme::text_primary())
+                                .child(format!("◈ {role}")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(AthenaTheme::text_muted())
+                                .child(summary.clone()),
+                        ),
                 );
             }
             ChatItemKind::DesignAnnotation {
@@ -647,33 +535,28 @@ pub fn render_chat(
                 note,
                 ..
             } => {
-                feed = feed.child(
-                    glass_card()
-                        .p(px(11.0))
-                        .border_color(AthenaTheme::accent_indigo().opacity(0.45))
+                feed_inner = feed_inner.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(10.0))
+                        .bg(AthenaTheme::glass_button_bg())
+                        .border_1()
+                        .border_color(AthenaTheme::border_hairline())
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(3.0))
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(AthenaTheme::accent_indigo())
-                                        .child(format!("◎ DESIGN ANNOTATION · {selector}")),
-                                )
-                                .child(status_badge(
-                                    format!("{attribute_name}={attribute_value}"),
-                                    AthenaTheme::accent_cyan(),
-                                )),
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(AthenaTheme::accent_indigo())
+                                .child(format!("{selector} · {attribute_name}={attribute_value}")),
                         )
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(AthenaTheme::text_primary())
+                                .text_xs()
+                                .text_color(AthenaTheme::text_secondary())
                                 .child(note.clone()),
                         ),
                 );
@@ -682,18 +565,21 @@ pub fn render_chat(
     }
 
     if let Some((streaming_model, streaming_text)) = ws.active_streaming_reply() {
-        feed = feed.child(
-            glass_card()
-                .p(px(12.0))
-                .border_color(AthenaTheme::accent_cyan().opacity(0.5))
+        feed_inner = feed_inner.child(
+            div()
+                .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
                         .text_xs()
-                        .text_color(AthenaTheme::accent_cyan())
-                        .child(format!("{streaming_model} (streaming...)")),
+                        .text_color(AthenaTheme::text_muted())
+                        .child("✦")
+                        .child(format!("Riffing · {streaming_model}...")),
                 )
                 .child(
                     div()
@@ -705,10 +591,93 @@ pub fn render_chat(
                         )),
                 ),
         );
+    } else if is_running {
+        feed_inner = feed_inner.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .text_xs()
+                .text_color(AthenaTheme::text_muted())
+                .child("✦")
+                .child("Thinking..."),
+        );
     }
 
+    let feed = div()
+        .id("chat-timeline-feed")
+        .flex_1()
+        .w_full()
+        .overflow_y_scroll()
+        .child(feed_inner);
+
+    // Floating Model Picker popover right above the composer pill (Grok Build & Zeron style!)
+    let model_picker = if ws.model_picker_open {
+        let catalog = ws.model_manifest.models.clone();
+        let mut grid = div().flex().flex_wrap().gap(px(5.0));
+        for (i, m) in catalog.into_iter().enumerate() {
+            let active = m.model_id == thread.active_model.model_id;
+            let label = format!("{} · {}", m.display_name, m.provider.short_tag());
+            let target = m.clone();
+            grid = grid.child(
+                glass_pill_btn(
+                    ("pick-model", i),
+                    label,
+                    active,
+                    Some(AthenaTheme::status_emerald()),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.switch_model(target.clone(), cx);
+                })),
+            );
+        }
+        Some(
+            div()
+                .w_full()
+                .mb(px(8.0))
+                .bg(AthenaTheme::popover_bg())
+                .border_1()
+                .border_color(AthenaTheme::border_specular())
+                .rounded(px(14.0))
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(AthenaTheme::text_secondary())
+                                .child("Switch Model (auto-preserves sessions & budgeted handoff)"),
+                        )
+                        .child(
+                            square_icon_btn("close-model-picker", "×", false, 20.0).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.model_picker_open = false;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+                .child(grid),
+        )
+    } else {
+        None
+    };
+
+    // Optional pending follow-up queue / review chips strip above composer
     let queue_strip = if !ws.pending_queue.is_empty() || !ws.pending_review_comments.is_empty() {
-        let mut row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        let mut row = div()
+            .w_full()
+            .mb(px(6.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
         for q in &ws.pending_queue {
             row = row.child(status_badge(
                 format!("Queued: {}", q.prompt),
@@ -725,7 +694,7 @@ pub fn render_chat(
             row = row.child(
                 glass_pill_btn(
                     "send-rc-chat-btn",
-                    format!("Send {} Review(s) ↵", ws.pending_review_comments.len()),
+                    format!("Send {} review(s) ↵", ws.pending_review_comments.len()),
                     true,
                     Some(AthenaTheme::accent_indigo()),
                 )
@@ -740,136 +709,163 @@ pub fn render_chat(
     };
 
     let is_steer = matches!(thread.follow_up_mode, FollowUpMode::Steer);
-    let stop_btn = if is_running {
-        Some(
-            glass_pill_btn(
-                "stop-turn-btn",
-                "■ Stop",
-                true,
-                Some(AthenaTheme::status_rose()),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.cancel_active_turn(cx);
-            })),
-        )
-    } else {
-        None
-    };
+    let env_label = ws
+        .last_routing
+        .as_ref()
+        .map(|r| r.environment.name.clone())
+        .unwrap_or_else(|| "This Mac".into());
+    let branch_label = thread
+        .worktree_branch
+        .clone()
+        .unwrap_or_else(|| "main".into());
 
-    let mut action_btns = div()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .child(
-            glass_pill_btn(
-                "followup-mode-btn",
-                format!("Follow-up: {}", thread.follow_up_mode.label()),
-                true,
-                Some(if is_steer {
-                    AthenaTheme::accent_cyan()
-                } else {
-                    AthenaTheme::status_amber()
-                }),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_follow_up_mode(cx);
-            })),
-        )
-        .child(
-            glass_pill_btn("quick-build-btn", "⚙ Run Build", false, None).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.run_build_command("cargo check --workspace", cx);
-                },
-            )),
-        )
-        .child(
-            glass_pill_btn("quick-sub-btn", "◉ Delegate Subagent", false, None).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.delegate_subagent("Code Reviewer", cx);
-                }),
-            ),
-        );
-
-    if let Some(cfg) = &ws.project_config {
-        for (i, script) in cfg.scripts.iter().take(2).enumerate() {
-            let s_clone = script.clone();
-            action_btns = action_btns.child(
-                glass_pill_btn(
-                    ("proj-script", i),
-                    format!("▶ {}", script.name),
-                    false,
-                    Some(AthenaTheme::accent_indigo()),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.run_project_script(&s_clone, cx);
-                })),
-            );
-        }
-    }
-
-    let composer = glass_card()
-        .p(px(10.0))
+    // Signature floating pill composer + quiet metadata strip directly underneath (Shipspace × Zeron × Grok Build!)
+    let composer_dock = div()
+        .w_full()
+        .max_w(px(740.0))
+        .mx_auto()
+        .px(px(20.0))
+        .pb(px(14.0))
+        .pt(px(4.0))
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .children(model_picker)
         .children(queue_strip)
         .child(
+            // Single sleek dark capsule pill (`rounded(22px)`)
             div()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(8.0))
-                .bg(AthenaTheme::shell_bg())
+                .w_full()
+                .min_h(px(46.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(22.0))
+                .bg(AthenaTheme::composer_bg())
                 .border_1()
-                .border_color(AthenaTheme::border_hairline())
+                .border_color(AthenaTheme::border_specular())
+                .flex()
+                .items_center()
+                .gap(px(8.0))
                 .child(
-                    Input::new(&ws.composer_input)
-                        .appearance(false)
-                        .bordered(false),
+                    // Left `+` circular button (triggers handoff packet)
+                    square_icon_btn("comp-plus-handoff", "+", false, 28.0)
+                        .rounded_full()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_context_handoff(cx);
+                        })),
+                )
+                .child(
+                    div().flex_1().child(
+                        Input::new(&ws.composer_input)
+                            .appearance(false)
+                            .bordered(false),
+                    ),
+                )
+                .child(
+                    // Quiet inline model dropdown trigger (`Claude Sonnet 4.5 ⌄`)
+                    ghost_meta_btn(
+                        "model-switcher-btn",
+                        format!("{} ⌄", thread.active_model.display_name),
+                        None,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.model_picker_open = !this.model_picker_open;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    // Signature high-contrast solid white circle CTA (Stop when running, Send when idle)
+                    if is_running {
+                        primary_circle_btn("stop-turn-btn", "■", 28.0).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.cancel_active_turn(cx);
+                            },
+                        ))
+                    } else {
+                        primary_circle_btn("send-msg-btn", "↑", 28.0).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.submit_composer(window, cx);
+                            },
+                        ))
+                    },
                 ),
         )
         .child(
+            // Quiet metadata bar below the composer pill (exact Shipspace / Grok Build / Zeron pattern!)
             div()
+                .w_full()
+                .px(px(8.0))
+                .pt(px(6.0))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
-                .child(action_btns)
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
-                        .children(stop_btn)
+                        .gap(px(4.0))
                         .child(
-                            glass_pill_btn(
-                                "send-msg-btn",
-                                if is_running && !is_steer {
-                                    "Queue ↵"
-                                } else if is_running {
-                                    "Steer ↵"
-                                } else {
-                                    "Send ↵"
-                                },
-                                true,
-                                Some(AthenaTheme::accent_cyan()),
+                            ghost_meta_btn(
+                                "perm-mode-btn",
+                                thread.permission_mode.short_label(),
+                                Some(perm_dot),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_composer(window, cx);
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_permission_mode(cx);
+                            })),
+                        )
+                        .child(
+                            ghost_meta_btn("meta-branch-btn", format!("⌥ {branch_label}"), None)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_center_view(CenterView::Worktrees, window, cx);
+                                })),
+                        )
+                        .child(
+                            ghost_meta_btn(
+                                "followup-mode-btn",
+                                if is_steer { "Steer" } else { "Queue" },
+                                None,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_follow_up_mode(cx);
                             })),
                         ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            ghost_meta_btn(
+                                "live-cli-toggle",
+                                if ws.use_live_cli { "Live CLI" } else { "Fast" },
+                                Some(if ws.use_live_cli {
+                                    AthenaTheme::status_emerald()
+                                } else {
+                                    AthenaTheme::text_muted()
+                                }),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_live_cli(cx);
+                            })),
+                        )
+                        .child(
+                            ghost_meta_btn("meta-env-btn", env_label, None).on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.set_center_view(CenterView::Environments, window, cx);
+                                },
+                            )),
+                        )
+                        .child(context_circle(&thread.context, true)),
                 ),
         );
 
     div()
         .flex_1()
         .h_full()
-        .p(px(12.0))
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .child(header)
-        .children(model_picker)
         .child(feed)
-        .child(composer)
+        .child(composer_dock)
         .into_any_element()
 }

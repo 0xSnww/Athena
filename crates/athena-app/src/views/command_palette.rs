@@ -1,6 +1,6 @@
 use crate::state::{AthenaWorkspace, CenterView};
 use crate::theme::AthenaTheme;
-use crate::widgets::{glass_card, status_badge};
+use crate::widgets::glass_card;
 use gpui_kit::component::input::Input;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
@@ -73,7 +73,7 @@ pub fn render_command_palette(
         }
     }
 
-    let mut list = div().flex().flex_col().gap(px(4.0));
+    let mut list = div().flex().flex_col().gap(px(2.0));
     for (idx, (label, tag, action)) in filtered.into_iter().enumerate() {
         list = list.child(
             div()
@@ -81,14 +81,8 @@ pub fn render_command_palette(
                 .px(px(10.0))
                 .py(px(7.0))
                 .rounded(px(8.0))
-                .bg(AthenaTheme::glass_button_bg())
-                .border_1()
-                .border_color(AthenaTheme::border_hairline())
                 .cursor_pointer()
-                .hover(|s| {
-                    s.bg(AthenaTheme::glass_button_active())
-                        .border_color(AthenaTheme::border_focus())
-                })
+                .hover(|s| s.bg(AthenaTheme::card_hover()))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -121,7 +115,13 @@ pub fn render_command_palette(
                         .text_color(AthenaTheme::text_primary())
                         .child(label),
                 )
-                .child(status_badge(tag, AthenaTheme::accent_cyan())),
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_size(px(10.5))
+                        .text_color(AthenaTheme::text_muted())
+                        .child(tag),
+                ),
         );
     }
 

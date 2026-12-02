@@ -5,14 +5,15 @@ mod views;
 mod widgets;
 
 use ascii_bg::ascii_background_layer;
+use gpui_kit::assets::IconName;
 use gpui_kit::{
     AppContext, Bounds, Context, InteractiveElement, IntoElement, KeyBinding, ParentElement,
-    Render, Styled, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, div, point, px, size,
+    Render, StatefulInteractiveElement, Styled, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, div, point, px, size,
 };
 use state::{AthenaWorkspace, CenterView};
 use theme::AthenaTheme;
-use widgets::status_badge;
+use widgets::{square_icon_btn, square_lucide_btn, status_badge};
 
 gpui_kit::actions!(
     athena,
@@ -20,6 +21,7 @@ gpui_kit::actions!(
         Quit,
         ToggleTerminal,
         ToggleBuddy,
+        ToggleSidebar,
         ToggleCommandPalette,
         CancelTurn,
         NewChat,
@@ -43,14 +45,34 @@ impl Render for AthenaWorkspace {
         let show_palette = self.command_palette_open;
         let banner = self.status_banner.clone();
 
+        let proj_name = self
+            .active_project()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "workspace".into());
+        let active_title = self
+            .active_thread()
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "Athena".into());
+        let center_label = match self.center_view {
+            CenterView::Chat => format!("{active_title} · {proj_name}"),
+            CenterView::Diff => format!("Changes · {proj_name}"),
+            CenterView::Worktrees => format!("Worktrees · {proj_name}"),
+            CenterView::Browser => "Browser Preview".into(),
+            CenterView::Devices => "Device Emulators".into(),
+            CenterView::Swarm => "Agent Swarm".into(),
+            CenterView::Environments => "Machines & Tailscale".into(),
+            CenterView::Automations => "Automations & Workflows".into(),
+            CenterView::Settings => "Settings".into(),
+        };
+
+        let active_runs = self.running_thread_count();
+        // Frameless Zeron / Shipspace top header: traffic lights + quiet chrome, centered session title, sleek view strip
         let titlebar = div()
-            .h(px(38.0))
+            .h(px(42.0))
             .w_full()
             .pl(px(82.0))
             .pr(px(14.0))
-            .border_b_1()
-            .border_color(AthenaTheme::border_hairline())
-            .bg(AthenaTheme::rail_bg())
+            .bg(AthenaTheme::rail_bg().opacity(0.45))
             .flex()
             .items_center()
             .justify_between()
@@ -58,25 +80,74 @@ impl Render for AthenaWorkspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(4.0))
+                    .child(
+                        square_icon_btn(
+                            "hdr-sidebar-toggle",
+                            if self.sidebar_expanded { "◧" } else { "◨" },
+                            self.sidebar_expanded,
+                            28.0,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sidebar_expanded = !this.sidebar_expanded;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        square_lucide_btn(
+                            "hdr-cmdk",
+                            IconName::Search,
+                            self.command_palette_open,
+                            28.0,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.command_palette_open = !this.command_palette_open;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        square_icon_btn("hdr-new-chat", "+", false, 28.0).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.create_new_chat(cx);
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded_full()
+                            .bg(AthenaTheme::card_hover())
+                            .border_1()
+                            .border_color(AthenaTheme::border_specular())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .text_color(AthenaTheme::text_primary())
+                            .child("✦"),
+                    )
                     .child(
                         div()
                             .text_xs()
                             .text_color(AthenaTheme::text_primary())
-                            .child("ATHENA ADE"),
+                            .child(center_label),
                     )
-                    .child(status_badge(
-                        format!("ASCII: {}", ascii_preset.label()),
-                        AthenaTheme::accent_cyan(),
-                    ))
-                    .children(banner.map(|b| status_badge(b, AthenaTheme::status_emerald()))),
+                    .children((active_runs > 0).then(|| {
+                        status_badge(format!("{active_runs} active"), AthenaTheme::status_amber())
+                    }))
+                    .children(banner.map(|b| {
+                        let short: String = b.chars().take(48).collect();
+                        status_badge(short, AthenaTheme::status_emerald())
+                    })),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(AthenaTheme::text_muted())
-                    .child("⌘K Palette · ⌘1-8 Views · ⌘J PTY · ⌘B Buddy · ⌘N Chat"),
-            );
+            .child(views::rail::render_rail(self, window, cx));
 
         let center_panel = match self.center_view {
             CenterView::Chat => views::chat::render_chat(self, window, cx),
@@ -92,7 +163,6 @@ impl Render for AthenaWorkspace {
             CenterView::Settings => views::settings::render_settings(self, window, cx),
         };
 
-        let rail = views::rail::render_rail(self, window, cx);
         let sidebar = views::sidebar::render_sidebar(self, window, cx);
         let buddy = if show_buddy {
             Some(views::buddy::render_buddy(self, window, cx))
@@ -100,12 +170,16 @@ impl Render for AthenaWorkspace {
             None
         };
         let term_drawer = if show_terminal {
-            Some(views::terminal_drawer::render_terminal_drawer(self, window, cx))
+            Some(views::terminal_drawer::render_terminal_drawer(
+                self, window, cx,
+            ))
         } else {
             None
         };
         let palette_overlay = if show_palette {
-            Some(views::command_palette::render_command_palette(self, window, cx))
+            Some(views::command_palette::render_command_palette(
+                self, window, cx,
+            ))
         } else {
             None
         };
@@ -121,6 +195,10 @@ impl Render for AthenaWorkspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleBuddy, _, cx| {
                 this.show_buddy = !this.show_buddy;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.sidebar_expanded = !this.sidebar_expanded;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, _, cx| {
@@ -178,7 +256,6 @@ impl Render for AthenaWorkspace {
                             .flex_1()
                             .min_h_0()
                             .flex()
-                            .child(rail)
                             .child(sidebar)
                             .child(
                                 div()
@@ -207,6 +284,7 @@ fn main() {
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("cmd-j", ToggleTerminal, None),
                 KeyBinding::new("cmd-b", ToggleBuddy, None),
+                KeyBinding::new("cmd-\\", ToggleSidebar, None),
                 KeyBinding::new("cmd-k", ToggleCommandPalette, None),
                 KeyBinding::new("escape", CancelTurn, None),
                 KeyBinding::new("cmd-n", NewChat, None),
@@ -226,9 +304,9 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_background: WindowBackgroundAppearance::Blurred,
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Athena ADE".into()),
+                    title: Some("Athena".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(14.0), px(12.0))),
+                    traffic_light_position: Some(point(px(16.0), px(14.0))),
                 }),
                 ..Default::default()
             };
