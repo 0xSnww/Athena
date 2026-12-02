@@ -5,7 +5,6 @@ mod views;
 mod widgets;
 
 use ascii_bg::ascii_background_layer;
-use gpui_kit::assets::IconName;
 use gpui_kit::{
     AppContext, Bounds, Context, InteractiveElement, IntoElement, KeyBinding, ParentElement,
     Render, StatefulInteractiveElement, Styled, TitlebarOptions, Window,
@@ -13,7 +12,7 @@ use gpui_kit::{
 };
 use state::{AthenaWorkspace, CenterView};
 use theme::AthenaTheme;
-use widgets::{square_icon_btn, square_lucide_btn, status_badge};
+use widgets::{square_icon_btn, status_badge};
 
 gpui_kit::actions!(
     athena,
@@ -66,13 +65,16 @@ impl Render for AthenaWorkspace {
         };
 
         let active_runs = self.running_thread_count();
-        // Frameless Zeron / Shipspace top header: traffic lights + quiet chrome, centered session title, sleek view strip
-        let titlebar = div()
-            .h(px(42.0))
+        let sidebar_open = self.sidebar_expanded;
+
+        // Frameless main-canvas header (Zeron × Grok Build × Shipspace):
+        // when the sidebar is expanded, traffic lights live in the sidebar header so this bar starts cleanly at left;
+        // when collapsed, we pad past the traffic lights on the left.
+        let canvas_header = div()
+            .h(px(44.0))
             .w_full()
-            .pl(px(82.0))
+            .pl(px(if sidebar_open { 16.0 } else { 84.0 }))
             .pr(px(14.0))
-            .bg(AthenaTheme::rail_bg().opacity(0.45))
             .flex()
             .items_center()
             .justify_between()
@@ -80,44 +82,15 @@ impl Render for AthenaWorkspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        square_icon_btn(
-                            "hdr-sidebar-toggle",
-                            if self.sidebar_expanded { "◧" } else { "◨" },
-                            self.sidebar_expanded,
-                            28.0,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar_expanded = !this.sidebar_expanded;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        square_lucide_btn(
-                            "hdr-cmdk",
-                            IconName::Search,
-                            self.command_palette_open,
-                            28.0,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.command_palette_open = !this.command_palette_open;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        square_icon_btn("hdr-new-chat", "+", false, 28.0).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.create_new_chat(cx);
-                            },
-                        )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
                     .gap(px(8.0))
+                    .children((!sidebar_open).then(|| {
+                        square_icon_btn("hdr-expand-sb", "◧", false, 26.0).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.sidebar_expanded = true;
+                                cx.notify();
+                            },
+                        ))
+                    }))
                     .child(
                         div()
                             .w(px(18.0))
@@ -143,7 +116,7 @@ impl Render for AthenaWorkspace {
                         status_badge(format!("{active_runs} active"), AthenaTheme::status_amber())
                     }))
                     .children(banner.map(|b| {
-                        let short: String = b.chars().take(48).collect();
+                        let short: String = b.chars().take(44).collect();
                         status_badge(short, AthenaTheme::status_emerald())
                     })),
             )
@@ -243,31 +216,53 @@ impl Render for AthenaWorkspace {
             .on_action(cx.listener(|this, _: &ViewSettings, window, cx| {
                 this.set_center_view(CenterView::Settings, window, cx);
             }))
-            .child(ascii_background_layer(ascii_preset, self.has_active_work()))
             .child(
                 div()
                     .relative()
                     .size_full()
                     .flex()
-                    .flex_col()
-                    .child(titlebar)
+                    .child(sidebar)
                     .child(
+                        // Main obsidian canvas with halftone stippled flanks behind header, chat & floating cards
                         div()
+                            .relative()
                             .flex_1()
-                            .min_h_0()
+                            .min_w_0()
+                            .h_full()
                             .flex()
-                            .child(sidebar)
+                            .flex_col()
+                            .child(ascii_background_layer(ascii_preset, self.has_active_work()))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
+                                    .relative()
+                                    .size_full()
                                     .flex()
                                     .flex_col()
-                                    .child(div().flex_1().min_h_0().flex().child(center_panel))
-                                    .children(term_drawer),
-                            )
-                            .children(buddy),
+                                    .child(canvas_header)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .flex()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .h_full()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_h_0()
+                                                            .flex()
+                                                            .child(center_panel),
+                                                    )
+                                                    .children(term_drawer),
+                                            )
+                                            .children(buddy),
+                                    ),
+                            ),
                     ),
             )
             .children(palette_overlay)
@@ -279,6 +274,7 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
+            theme::install_component_theme(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([
                 KeyBinding::new("cmd-q", Quit, None),
@@ -306,7 +302,7 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Athena".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(16.0), px(14.0))),
+                    traffic_light_position: Some(point(px(16.0), px(15.0))),
                 }),
                 ..Default::default()
             };

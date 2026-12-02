@@ -1,156 +1,137 @@
 use athena_core::ContextSeverity;
-use gpui_kit::{Hsla, hsla};
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::{App, Hsla, Rgba, px};
 
-/// Refined monochrome obsidian design system inspired by Zeron, Grok Build, and Shipspace.
-/// Neutral charcoal surfaces, whisper-thin 1px hairlines, crisp off-white typography,
-/// and surgical semantic accents only where status matters.
+/// Builds an `Hsla` from a `0xRRGGBB` literal plus alpha.
+fn hex(rgb: u32, a: f32) -> Hsla {
+    Rgba {
+        r: ((rgb >> 16) & 0xff) as f32 / 255.0,
+        g: ((rgb >> 8) & 0xff) as f32 / 255.0,
+        b: (rgb & 0xff) as f32 / 255.0,
+        a,
+    }
+    .into()
+}
+
+/// Athena's design tokens.
+///
+/// Direction (from Zeron, Grok Build and the Shipspace reference): a flat,
+/// near-black neutral canvas; surfaces separated by 2–4% luminance steps and
+/// hairlines rather than by color; white is the only "accent" for primary
+/// actions; hue is reserved for small status dots and project glyphs.
 pub struct AthenaTheme;
 
 impl AthenaTheme {
-    /// Deep near-black obsidian window canvas (with slight translucency for macOS vibrancy).
+    // ── Surfaces (darkest → lightest) ────────────────────────────────────
+    /// Window canvas.
     pub fn shell_bg() -> Hsla {
-        hsla(240.0 / 360.0, 0.06, 0.045, 0.90)
+        hex(0x0C0C0E, 1.0)
     }
-
-    /// Slightly recessed frameless rail / header surface.
-    pub fn rail_bg() -> Hsla {
-        hsla(240.0 / 360.0, 0.05, 0.055, 0.88)
-    }
-
-    /// Quiet matte dark sidebar panel (`#101012`).
+    /// Sidebar: one step up from the canvas.
     pub fn sidebar_bg() -> Hsla {
-        hsla(240.0 / 360.0, 0.05, 0.065, 0.92)
+        hex(0x111113, 1.0)
     }
-
-    /// Elevated floating drawer / panel surface (`#121214`).
+    /// Docked panels (terminal drawer, settings sections).
     pub fn panel_bg() -> Hsla {
-        hsla(240.0 / 360.0, 0.05, 0.075, 0.94)
+        hex(0x111113, 1.0)
     }
-
-    /// Floating card surface (`#151518`) — used for right-hand workspace/team cards & diff panes.
+    /// Floating cards (right-hand inspector, diff panes, approval cards).
     pub fn card_bg() -> Hsla {
-        hsla(240.0 / 360.0, 0.05, 0.086, 0.92)
+        hex(0x161618, 0.96)
     }
-
-    /// Subtle lifted hover / selected list-row surface (`#1E1E22`).
+    /// Selected list row / hovered card.
     pub fn card_hover() -> Hsla {
-        hsla(240.0 / 360.0, 0.05, 0.135, 0.96)
+        hex(0x222225, 1.0)
     }
-
-    /// User chat bubble surface (`#1F1F23`, clean matte charcoal).
+    /// User message bubble.
     pub fn bubble_bg() -> Hsla {
-        hsla(240.0 / 360.0, 0.05, 0.135, 0.95)
+        hex(0x1C1C1F, 1.0)
     }
-
-    /// Floating composer pill surface (`#161619`).
+    /// Composer surface.
     pub fn composer_bg() -> Hsla {
-        hsla(240.0 / 360.0, 0.06, 0.095, 0.96)
+        hex(0x151517, 1.0)
     }
-
-    /// Crisp elevated menu / command palette popover (`#141417`).
+    /// Menus, palette, popovers.
     pub fn popover_bg() -> Hsla {
-        hsla(240.0 / 360.0, 0.06, 0.082, 0.98)
+        hex(0x18181B, 1.0)
     }
-
-    /// Recessed input / code well (`#0D0D0F`).
+    /// Recessed wells: inputs, code blocks, terminal screen.
     pub fn input_well() -> Hsla {
-        hsla(240.0 / 360.0, 0.06, 0.052, 0.95)
+        hex(0x09090B, 1.0)
+    }
+    /// Kept for header strip compatibility.
+    #[allow(dead_code)]
+    pub fn rail_bg() -> Hsla {
+        hex(0x0C0C0E, 1.0)
     }
 
-    /// Pure high-contrast white primary circular CTA (Send / Download / Action).
-    pub fn cta_primary_bg() -> Hsla {
-        hsla(0.0, 0.0, 0.96, 1.0)
-    }
-
-    /// Deep obsidian glyph color inside pure-white CTA buttons.
-    pub fn cta_primary_fg() -> Hsla {
-        hsla(240.0 / 360.0, 0.08, 0.06, 1.0)
-    }
-
-    /// Whisper-quiet button fill (`rgba(255,255,255,0.04)`).
+    // ── Interactive fills ────────────────────────────────────────────────
     pub fn glass_button_bg() -> Hsla {
-        hsla(0.0, 0.0, 1.0, 0.04)
+        hex(0xFFFFFF, 0.035)
     }
-
-    /// Clean neutral hover fill (`rgba(255,255,255,0.085)`).
     pub fn glass_button_hover() -> Hsla {
-        hsla(0.0, 0.0, 1.0, 0.085)
+        hex(0xFFFFFF, 0.06)
     }
-
-    /// Active pill fill — neutral lifted graphite (`rgba(255,255,255,0.12)`).
     pub fn glass_button_active() -> Hsla {
-        hsla(0.0, 0.0, 1.0, 0.12)
+        hex(0xFFFFFF, 0.09)
+    }
+    /// White primary button (Send, Approve, Create).
+    pub fn cta_primary_bg() -> Hsla {
+        hex(0xF2F2F3, 1.0)
+    }
+    pub fn cta_primary_fg() -> Hsla {
+        hex(0x0C0C0E, 1.0)
     }
 
-    /// Ultra-subtle 1px structural hairline (`rgba(255,255,255,0.07)`).
+    // ── Lines ────────────────────────────────────────────────────────────
     pub fn border_hairline() -> Hsla {
-        hsla(0.0, 0.0, 1.0, 0.07)
+        hex(0xFFFFFF, 0.06)
     }
-
-    /// Hover / elevated border (`rgba(255,255,255,0.14)`).
     pub fn border_specular() -> Hsla {
-        hsla(0.0, 0.0, 1.0, 0.14)
+        hex(0xFFFFFF, 0.10)
     }
-
-    /// Focus ring — crisp neutral silver-white (`rgba(255,255,255,0.28)`).
     pub fn border_focus() -> Hsla {
-        hsla(0.0, 0.0, 1.0, 0.28)
+        hex(0xFFFFFF, 0.22)
     }
 
-    /// Primary crisp off-white text (`#F4F4F6`).
+    // ── Text ─────────────────────────────────────────────────────────────
     pub fn text_primary() -> Hsla {
-        hsla(240.0 / 360.0, 0.08, 0.95, 0.98)
+        hex(0xEDEDEF, 1.0)
     }
-
-    /// Secondary neutral silver text (`#A1A1AA`).
     pub fn text_secondary() -> Hsla {
-        hsla(240.0 / 360.0, 0.04, 0.67, 0.90)
+        hex(0xA0A0A8, 1.0)
     }
-
-    /// Quiet muted metadata text (`#6E6E77`).
     pub fn text_muted() -> Hsla {
-        hsla(240.0 / 360.0, 0.04, 0.46, 0.85)
+        hex(0x6B6B73, 1.0)
     }
-
-    /// Subtle monochrome halftone / stipple cloud tint.
+    /// Barely-there text for the stipple backdrop.
     pub fn ascii_tint() -> Hsla {
-        hsla(240.0 / 360.0, 0.04, 0.86, 0.11)
+        hex(0xFFFFFF, 0.075)
     }
 
-    /// Primary studio accent — crisp platinum-silver (replaces loud cyberpunk cyan).
+    // ── Accents (used sparingly) ─────────────────────────────────────────
+    /// Neutral "accent": in this system emphasis is brightness, not hue.
     pub fn accent_cyan() -> Hsla {
-        hsla(220.0 / 360.0, 0.14, 0.84, 1.0)
+        hex(0xEDEDEF, 1.0)
     }
-
-    /// Subtle muted violet accent (like Zeron inline code chips & project badges).
+    /// Code chips / file paths (Zeron's muted violet).
     pub fn accent_indigo() -> Hsla {
-        hsla(252.0 / 360.0, 0.56, 0.72, 1.0)
+        hex(0xA79BF2, 1.0)
     }
-
-    /// Tasteful desaturated emerald for running/success dots & diff additions.
     pub fn status_emerald() -> Hsla {
-        hsla(152.0 / 360.0, 0.52, 0.54, 1.0)
+        hex(0x4CC38A, 1.0)
     }
-
-    /// Warm muted amber for approvals / warnings / modified files.
     pub fn status_amber() -> Hsla {
-        hsla(36.0 / 360.0, 0.76, 0.60, 1.0)
+        hex(0xE8A54B, 1.0)
     }
-
-    /// Desaturated crimson for errors / diff removals / destructive actions.
     pub fn status_rose() -> Hsla {
-        hsla(352.0 / 360.0, 0.68, 0.62, 1.0)
+        hex(0xEB6F7C, 1.0)
     }
 
-    /// Subtle project badge color derived deterministically by index.
+    /// Project glyph colors, cycled by index.
     pub fn project_tint(idx: usize) -> Hsla {
-        match idx % 5 {
-            0 => hsla(252.0 / 360.0, 0.62, 0.66, 1.0), // violet (Zeron `api`)
-            1 => hsla(208.0 / 360.0, 0.70, 0.60, 1.0), // clean blue (Zeron `web`)
-            2 => hsla(152.0 / 360.0, 0.54, 0.52, 1.0), // emerald (Zeron `uptime`)
-            3 => hsla(32.0 / 360.0, 0.78, 0.60, 1.0),  // warm amber
-            _ => hsla(336.0 / 360.0, 0.62, 0.64, 1.0), // soft rose
-        }
+        const TINTS: [u32; 5] = [0x8B7CF6, 0x4F9CF0, 0x45C08A, 0xE79A4B, 0xE0679A];
+        hex(TINTS[idx % TINTS.len()], 1.0)
     }
 
     pub fn context_color(sev: ContextSeverity) -> Hsla {
@@ -160,4 +141,61 @@ impl AthenaTheme {
             ContextSeverity::Critical => Self::status_rose(),
         }
     }
+}
+
+/// Switches the component library to dark mode and maps its color slots onto
+/// Athena's tokens, so inputs, markdown, selection, carets, scrollbars and
+/// popovers match the hand-built chrome instead of the default light theme.
+pub fn install_component_theme(cx: &mut App) {
+    Theme::change(ThemeMode::Dark, None, cx);
+    Theme::update(cx, |t| {
+        t.font_size = px(14.0);
+        t.mono_font_size = px(12.5);
+        t.radius = px(8.0);
+        t.radius_lg = px(12.0);
+        t.shadow = false;
+
+        let c = &mut t.colors;
+        c.background = AthenaTheme::shell_bg();
+        c.foreground = AthenaTheme::text_primary();
+        c.border = AthenaTheme::border_hairline();
+        c.input = hex(0x000000, 0.0);
+        c.ring = AthenaTheme::border_focus();
+        c.caret = AthenaTheme::text_primary();
+        c.selection = hex(0x8B7CF6, 0.32);
+        c.muted = AthenaTheme::glass_button_bg();
+        c.muted_foreground = AthenaTheme::text_muted();
+        c.accent = AthenaTheme::glass_button_hover();
+        c.accent_foreground = AthenaTheme::text_primary();
+        c.popover = AthenaTheme::popover_bg();
+        c.popover_foreground = AthenaTheme::text_primary();
+        c.primary = AthenaTheme::cta_primary_bg();
+        c.primary_hover = hex(0xFFFFFF, 1.0);
+        c.primary_active = hex(0xD8D8DC, 1.0);
+        c.primary_foreground = AthenaTheme::cta_primary_fg();
+        c.secondary = AthenaTheme::glass_button_bg();
+        c.secondary_hover = AthenaTheme::glass_button_hover();
+        c.secondary_active = AthenaTheme::glass_button_active();
+        c.secondary_foreground = AthenaTheme::text_primary();
+        c.link = hex(0xC4BCF7, 1.0);
+        c.link_hover = hex(0xDDD8FB, 1.0);
+        c.link_active = hex(0xA79BF2, 1.0);
+        c.list = hex(0x000000, 0.0);
+        c.list_hover = AthenaTheme::glass_button_hover();
+        c.list_active = AthenaTheme::card_hover();
+        c.list_active_border = hex(0x000000, 0.0);
+        c.scrollbar = hex(0x000000, 0.0);
+        c.scrollbar_thumb = hex(0xFFFFFF, 0.10);
+        c.scrollbar_thumb_hover = hex(0xFFFFFF, 0.18);
+        c.sidebar = AthenaTheme::sidebar_bg();
+        c.sidebar_border = AthenaTheme::border_hairline();
+        c.sidebar_foreground = AthenaTheme::text_secondary();
+        c.title_bar = AthenaTheme::shell_bg();
+        c.title_bar_border = AthenaTheme::border_hairline();
+        c.window_border = AthenaTheme::border_hairline();
+        c.overlay = hex(0x000000, 0.55);
+        c.success = AthenaTheme::status_emerald();
+        c.warning = AthenaTheme::status_amber();
+        c.danger = AthenaTheme::status_rose();
+    });
 }

@@ -71,6 +71,7 @@ pub enum CenterView {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum ThreadFilter {
     All,
     Active,
@@ -79,6 +80,7 @@ pub enum ThreadFilter {
     Archived,
 }
 
+#[allow(dead_code)]
 impl ThreadFilter {
     pub fn label(&self) -> &'static str {
         match self {
@@ -164,6 +166,7 @@ pub struct AthenaWorkspace {
     pub ascii_preset: AsciiPreset,
     pub show_buddy: bool,
     pub sidebar_expanded: bool,
+    pub show_add_project_input: bool,
     pub show_terminal_drawer: bool,
     pub terminal_tab: TerminalTab,
     pub model_picker_open: bool,
@@ -504,6 +507,7 @@ impl AthenaWorkspace {
             ascii_preset: saved_ascii,
             show_buddy: true,
             sidebar_expanded: true,
+            show_add_project_input: false,
             show_terminal_drawer: false,
             terminal_tab: TerminalTab::InteractivePty,
             model_picker_open: false,
@@ -698,7 +702,21 @@ impl AthenaWorkspace {
         {
             self.selected_thread_id = self
                 .threads
-                .first()
+                .iter()
+                .find(|t| {
+                    matches!(t.status, ThreadStatus::Active)
+                        && self
+                            .store
+                            .list_chat_items(&t.id)
+                            .map(|items| !items.is_empty())
+                            .unwrap_or(false)
+                })
+                .or_else(|| {
+                    self.threads
+                        .iter()
+                        .find(|t| matches!(t.status, ThreadStatus::Active))
+                })
+                .or_else(|| self.threads.first())
                 .map(|t| t.id.clone())
                 .unwrap_or_default();
         }
@@ -1549,7 +1567,7 @@ impl AthenaWorkspace {
         }
     }
 
-    fn dispatch_agent_turn(&mut self, mut thread: Thread, prompt: String, cx: &mut Context<Self>) {
+    pub fn dispatch_agent_turn(&mut self, mut thread: Thread, prompt: String, cx: &mut Context<Self>) {
         // Compute budgeted portable or delta handoff BEFORE appending the new prompt
         let existing_items = self.store.list_chat_items(&thread.id).unwrap_or_default();
         let prepared_handoff = ContextHandoffBuilder::prepare_for_provider(

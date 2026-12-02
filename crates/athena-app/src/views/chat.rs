@@ -66,6 +66,64 @@ pub fn render_chat(
         .flex_col()
         .gap(px(18.0));
 
+    if ws.chat_items.is_empty() && !is_running {
+        let starters = [
+            ("Review uncommitted diff", "Inspect the current git diff and summarize any risks or improvements."),
+            ("Run workspace tests", "Run the full workspace test suite and report any failures."),
+            ("Audit architecture", "Review the project structure and suggest the highest-leverage refactor."),
+        ];
+        let mut chips = div().flex().flex_wrap().justify_center().gap(px(8.0));
+        for (i, (label, prompt)) in starters.iter().enumerate() {
+            let p_str = (*prompt).to_string();
+            chips = chips.child(
+                glass_pill_btn(("starter-chip", i), *label, false, None).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if let Some(t) = this.active_thread().cloned() {
+                            this.dispatch_agent_turn(t, p_str.clone(), cx);
+                        }
+                    },
+                )),
+            );
+        }
+        feed_inner = feed_inner.child(
+            div()
+                .w_full()
+                .pt(px(120.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(14.0))
+                .child(
+                    div()
+                        .w(px(38.0))
+                        .h(px(38.0))
+                        .rounded_full()
+                        .bg(AthenaTheme::card_bg())
+                        .border_1()
+                        .border_color(AthenaTheme::border_specular())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_base()
+                        .text_color(AthenaTheme::text_primary())
+                        .child("✦"),
+                )
+                .child(
+                    div()
+                        .text_base()
+                        .text_color(AthenaTheme::text_primary())
+                        .child(thread.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(AthenaTheme::text_muted())
+                        .child("Ask anything, delegate to a subagent, or start from a quick action below."),
+                )
+                .child(chips),
+        );
+    }
+
     for (item_idx, item) in ws.chat_items.iter().enumerate() {
         match &item.kind {
             ChatItemKind::UserMessage { text } => {

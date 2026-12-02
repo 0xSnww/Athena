@@ -24,7 +24,7 @@ pub fn render_sidebar(
             .to_string();
         return div()
             .pl(px(12.0))
-            .pt(px(8.0))
+            .pt(px(50.0))
             .flex()
             .flex_col()
             .items_start()
@@ -76,7 +76,45 @@ pub fn render_sidebar(
             .into_any_element();
     }
 
-    // Expanded Zeron × Grok Build clean left sidebar (`236px`)
+    // Top row inside full-height sidebar (clears macOS traffic lights, exact Zeron × Grok Build chrome!)
+    let sidebar_top = div()
+        .h(px(44.0))
+        .pl(px(76.0))
+        .pr(px(10.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .child(
+                    square_icon_btn("sb-collapse", "◧", false, 26.0).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.sidebar_expanded = false;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    square_lucide_btn("sb-top-search", IconName::Search, false, 26.0).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.command_palette_open = !this.command_palette_open;
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        )
+        .child(
+            square_icon_btn("sb-top-new", "+", false, 26.0).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.create_new_chat(cx);
+                },
+            )),
+        );
+
+    // Clean borderless ghost action rows
     let nav_row = |id: &'static str, icon: IconName, label: &'static str, shortcut: &'static str| {
         div()
             .id(id)
@@ -149,17 +187,20 @@ pub fn render_sidebar(
             )),
         );
 
-    // Subtle filter strip (no loud boxes)
+    // Compact 3-way filter segmented control (never overflows 236px!)
     let filters = [
-        ThreadFilter::All,
-        ThreadFilter::Active,
-        ThreadFilter::Snoozed,
-        ThreadFilter::Settled,
-        ThreadFilter::Archived,
+        (ThreadFilter::All, "All"),
+        (ThreadFilter::Active, "Active"),
+        (ThreadFilter::Settled, "Done"),
+        (ThreadFilter::Snoozed, "Snoozed"),
     ];
-    let mut filter_row = div().flex().items_center().gap(px(4.0)).px(px(6.0));
-    for (idx, f) in filters.iter().enumerate() {
-        let target = *f;
+    let mut filter_row = div()
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .px(px(4.0));
+    for (idx, (target, label)) in filters.iter().enumerate() {
+        let target = *target;
         let is_active = ws.thread_filter == target;
         filter_row = filter_row.child(
             div()
@@ -184,7 +225,7 @@ pub fn render_sidebar(
                     this.thread_filter = target;
                     cx.notify();
                 }))
-                .child(f.label()),
+                .child(*label),
         );
     }
 
@@ -213,7 +254,7 @@ pub fn render_sidebar(
             .filter(|t| {
                 t.project_id == proj.id
                     && match ws.thread_filter {
-                        ThreadFilter::All => true,
+                        ThreadFilter::All => !matches!(t.status, ThreadStatus::Archived),
                         ThreadFilter::Active => matches!(
                             t.status,
                             ThreadStatus::Active | ThreadStatus::NeedsAttention
@@ -354,7 +395,7 @@ pub fn render_sidebar(
             let row = div()
                 .id(("sb-thread", p_idx * 1000 + t_idx))
                 .h(px(30.0))
-                .pl(px(16.0))
+                .pl(px(14.0))
                 .pr(px(6.0))
                 .rounded(px(8.0))
                 .cursor_pointer()
@@ -409,69 +450,107 @@ pub fn render_sidebar(
         tree = tree.child(section);
     }
 
-    // Quiet bottom add-repo input + worktree toggle
-    let footer = div()
+    // Optional inline Add Repository box (only visible when user clicks `+` next to PROJECTS!)
+    let add_proj_inline = ws.show_add_project_input.then(|| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex_1()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(7.0))
+                    .bg(AthenaTheme::input_well())
+                    .border_1()
+                    .border_color(AthenaTheme::border_hairline())
+                    .child(
+                        Input::new(&ws.project_path_input)
+                            .appearance(false)
+                            .bordered(false),
+                    ),
+            )
+            .child(
+                square_icon_btn("sb-add-proj-go", "↵", false, 24.0).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.add_project(window, cx);
+                        this.show_add_project_input = false;
+                        cx.notify();
+                    },
+                )),
+            )
+    });
+
+    // Sleek monochrome bottom workspace bar (Worktrees, Devices, Swarm, Machines, Backdrop)
+    let bottom_dock = div()
         .pt(px(8.0))
         .border_t_1()
         .border_color(AthenaTheme::border_hairline())
         .flex()
-        .flex_col()
-        .gap(px(6.0))
+        .items_center()
+        .justify_between()
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(2.0))
                 .child(
-                    div()
-                        .flex_1()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(7.0))
-                        .bg(AthenaTheme::input_well())
-                        .border_1()
-                        .border_color(AthenaTheme::border_hairline())
-                        .child(
-                            Input::new(&ws.project_path_input)
-                                .appearance(false)
-                                .bordered(false),
-                        ),
+                    square_lucide_btn(
+                        "sb-nav-wt",
+                        IconName::GitBranch,
+                        ws.center_view == CenterView::Worktrees,
+                        28.0,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_center_view(CenterView::Worktrees, window, cx);
+                    })),
                 )
                 .child(
-                    square_icon_btn("sb-add-proj", "+", false, 26.0).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.add_project(window, cx);
-                        },
-                    )),
+                    square_lucide_btn(
+                        "sb-nav-dev",
+                        IconName::Smartphone,
+                        ws.center_view == CenterView::Devices,
+                        28.0,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_center_view(CenterView::Devices, window, cx);
+                    })),
+                )
+                .child(
+                    square_lucide_btn(
+                        "sb-nav-swarm",
+                        IconName::Sparkles,
+                        ws.center_view == CenterView::Swarm,
+                        28.0,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_center_view(CenterView::Swarm, window, cx);
+                    })),
+                )
+                .child(
+                    square_lucide_btn(
+                        "sb-nav-env",
+                        IconName::Network,
+                        ws.center_view == CenterView::Environments,
+                        28.0,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_center_view(CenterView::Environments, window, cx);
+                    })),
                 ),
         )
         .child(
-            div()
-                .px(px(4.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .id("sb-wt-toggle")
-                        .cursor_pointer()
-                        .text_size(px(10.5))
-                        .text_color(if ws.new_chat_with_worktree {
-                            AthenaTheme::text_secondary()
-                        } else {
-                            AthenaTheme::text_muted()
-                        })
-                        .hover(|s| s.text_color(AthenaTheme::text_primary()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.new_chat_with_worktree = !this.new_chat_with_worktree;
-                            cx.notify();
-                        }))
-                        .child(if ws.new_chat_with_worktree {
-                            "⌥ Worktree per chat: On"
-                        } else {
-                            "⌥ Worktree per chat: Off"
-                        }),
-                ),
+            square_lucide_btn(
+                "sb-nav-ascii",
+                IconName::Moon,
+                !matches!(ws.ascii_preset, athena_core::AsciiPreset::Off),
+                28.0,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                let next = this.ascii_preset.next();
+                this.set_ascii_preset(next, cx);
+            })),
         );
 
     div()
@@ -480,28 +559,49 @@ pub fn render_sidebar(
         .bg(AthenaTheme::sidebar_bg())
         .border_r_1()
         .border_color(AthenaTheme::border_hairline())
-        .px(px(10.0))
-        .py(px(10.0))
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .child(top_actions)
+        .child(sidebar_top)
         .child(
             div()
-                .pt(px(4.0))
+                .flex_1()
+                .min_h_0()
+                .px(px(10.0))
+                .pb(px(10.0))
                 .flex()
-                .items_center()
-                .justify_between()
-                .px(px(6.0))
+                .flex_col()
+                .gap(px(10.0))
+                .child(top_actions)
                 .child(
                     div()
-                        .text_size(px(10.0))
-                        .text_color(AthenaTheme::text_muted())
-                        .child("PROJECTS"),
-                ),
+                        .pt(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(AthenaTheme::text_muted())
+                                .child("PROJECTS"),
+                        )
+                        .child(
+                            square_icon_btn(
+                                "sb-toggle-add-proj",
+                                if ws.show_add_project_input { "−" } else { "+" },
+                                ws.show_add_project_input,
+                                18.0,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_add_project_input = !this.show_add_project_input;
+                                cx.notify();
+                            })),
+                        ),
+                )
+                .children(add_proj_inline)
+                .child(filter_row)
+                .child(tree)
+                .child(bottom_dock),
         )
-        .child(filter_row)
-        .child(tree)
-        .child(footer)
         .into_any_element()
 }
