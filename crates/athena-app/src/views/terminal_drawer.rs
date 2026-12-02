@@ -161,6 +161,14 @@ pub fn render_terminal_drawer(
         }
     };
 
+    let scrollback_offset = if ws.terminal_tab == TerminalTab::InteractivePty {
+        ws.active_pty_session()
+            .map(|p| p.scrollback_offset())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
     div()
         .h(px(225.0))
         .w_full()
@@ -216,6 +224,46 @@ pub fn render_terminal_drawer(
                         .flex()
                         .items_center()
                         .gap(px(6.0))
+                        .children((ws.terminal_tab == TerminalTab::InteractivePty).then(|| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    square_icon_btn("pty-scroll-up", "↑", false, 22.0).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(pty) = this.active_pty_session() {
+                                                let _ = pty.scroll_scrollback(5);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    square_icon_btn("pty-scroll-down", "↓", false, 22.0).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(pty) = this.active_pty_session() {
+                                                let _ = pty.scroll_scrollback(-5);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .children((scrollback_offset > 0).then(|| {
+                                    glass_pill_btn(
+                                        "pty-scroll-live",
+                                        format!("Live (+{scrollback_offset}L)"),
+                                        true,
+                                        Some(AthenaTheme::status_amber()),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(pty) = this.active_pty_session() {
+                                            pty.reset_scrollback();
+                                        }
+                                        cx.notify();
+                                    }))
+                                }))
+                        }))
                         .child(
                             glass_pill_btn(
                                 "pty-ctrlc",

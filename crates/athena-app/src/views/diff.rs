@@ -1,7 +1,7 @@
 use crate::state::AthenaWorkspace;
 use crate::theme::AthenaTheme;
 use crate::widgets::{glass_card, glass_pill_btn, square_icon_btn, status_badge};
-use athena_git::{DiffLineKind, DiffSource};
+use athena_git::{DiffLineKind, DiffSource, build_split_diff_rows};
 use gpui_kit::component::input::Input;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
@@ -68,6 +68,44 @@ pub fn render_diff(
                                 AthenaTheme::status_amber()
                             },
                         ))
+                        .children(ws.current_pr_info.as_ref().map(|pr| {
+                            let label = if pr.checks_summary.is_empty() {
+                                format!("{} #{} · {}", pr.forge.label(), pr.number, pr.state)
+                            } else {
+                                format!(
+                                    "{} #{} · {} · {}",
+                                    pr.forge.label(),
+                                    pr.number,
+                                    pr.state,
+                                    pr.checks_summary
+                                )
+                            };
+                            status_badge(label, AthenaTheme::accent_indigo())
+                        }))
+                        .children((ws.current_pr_info.is_none()
+                            && ws.detected_forge != athena_git::ForgeKind::Unknown)
+                            .then(|| {
+                                status_badge(
+                                    format!("Forge: {}", ws.detected_forge.label()),
+                                    AthenaTheme::accent_cyan(),
+                                )
+                            }))
+                        .child(
+                            glass_pill_btn(
+                                "diff-layout-toggle",
+                                if ws.diff_split_mode {
+                                    "Layout: Split"
+                                } else {
+                                    "Layout: Unified"
+                                },
+                                ws.diff_split_mode,
+                                Some(AthenaTheme::accent_cyan()),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.diff_split_mode = !this.diff_split_mode;
+                                cx.notify();
+                            })),
+                        )
                         .child(
                             glass_pill_btn(
                                 "diff-ws-toggle",
@@ -89,6 +127,7 @@ pub fn render_diff(
                             glass_pill_btn("diff-refresh", "↻ Refresh", false, None).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.refresh_diff_state_async();
+                                    this.refresh_pr_status_async();
                                     cx.notify();
                                 }),
                             ),
@@ -358,6 +397,84 @@ pub fn render_diff(
                 .text_color(AthenaTheme::text_muted())
                 .child("No diff lines for the current selection."),
         );
+    } else if ws.diff_split_mode {
+        let split_rows = build_split_diff_rows(&ws.diff_lines);
+        for (row_idx, srow) in split_rows.into_iter().take(400).enumerate() {
+            let render_half = |opt: Option<athena_git::DiffLine>| {
+                if let Some(line) = opt {
+                    let (bg, fg) = match line.kind {
+                        DiffLineKind::Header => (
+                            AthenaTheme::accent_indigo().opacity(0.14),
+                            AthenaTheme::accent_indigo(),
+                        ),
+                        DiffLineKind::Add => (
+                            AthenaTheme::status_emerald().opacity(0.14),
+                            AthenaTheme::status_emerald(),
+                        ),
+                        DiffLineKind::Remove => (
+                            AthenaTheme::status_rose().opacity(0.14),
+                            AthenaTheme::status_rose(),
+                        ),
+                        DiffLineKind::Context => (
+                            AthenaTheme::shell_bg().opacity(0.0),
+                            AthenaTheme::text_secondary(),
+                        ),
+                    };
+                    let ln = line
+                        .new_line
+                        .or(line.old_line)
+                        .map(|n| format!("{n:>4}"))
+                        .unwrap_or_else(|| "    ".into());
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(bg)
+                        .flex()
+                        .gap(px(6.0))
+                        .child(div().text_color(AthenaTheme::text_muted()).child(ln))
+                        .child(div().flex_1().truncate().text_color(fg).child(line.text))
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(AthenaTheme::shell_bg().opacity(0.18))
+                }
+            };
+            let click_ln = srow
+                .right
+                .as_ref()
+                .and_then(|l| l.new_line.or(l.old_line))
+                .or_else(|| srow.left.as_ref().and_then(|l| l.old_line.or(l.new_line)));
+            let is_sel = click_ln.is_some() && ws.selected_diff_line == click_ln;
+            let mut row = div()
+                .id(("diff-split-ln", row_idx))
+                .font_family("Menlo")
+                .text_xs()
+                .flex()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .rounded(px(4.0))
+                .bg(if is_sel {
+                    AthenaTheme::status_amber().opacity(0.18)
+                } else {
+                    AthenaTheme::shell_bg().opacity(0.0)
+                })
+                .child(render_half(srow.left))
+                .child(render_half(srow.right));
+            if let Some(ln) = click_ln {
+                row = row.on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_diff_line = Some(ln);
+                    cx.notify();
+                }));
+            }
+            diff_pane = diff_pane.child(row);
+        }
     } else {
         for (line_idx, line) in ws.diff_lines.iter().take(500).enumerate() {
             let line_num = line.new_line.or(line.old_line);

@@ -1,0 +1,32 @@
+{
+  "defaultThreadEnvMode": "worktree",
+  "scripts": [
+    {
+      "name": "Check Workspace",
+      "command": "cargo check --workspace",
+      "icon": "build",
+      "runOnWorktreeCreate": false,
+      "async": true,
+      "stopOnSettle": false,
+      "runOnSettle": false
+    },
+    {
+      "name": "Run Tests",
+      "command": "RUSTFLAGS=\"-D warnings\" cargo test --workspace",
+      "icon": "test",
+      "runOnWorktreeCreate": false,
+      "async": true,
+      "stopOnSettle": false,
+      "runOnSettle": false
+    },
+    {
+      "name": "Release Check",
+      "command": "./scripts/release_check.sh",
+      "icon": "lint",
+      "runOnWorktreeCreate": false,
+      "async": true,
+      "stopOnSettle": false,
+      "runOnSettle": false
+    }
+  ]
+}

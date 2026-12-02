@@ -318,7 +318,7 @@ async fn mcp_endpoint_tools_list_thread_list_and_auth_rejection() {
         .await
         .expect("tools/list");
     let tools = list_resp["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 31);
 
     // Authorized `tools/call` -> `athena_thread_list`.
     let call_resp = client

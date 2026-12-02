@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 athena-agents = { path = "../athena-agents" }
+athena-automation = { path = "../athena-automation" }
 athena-browser = { path = "../athena-browser" }
 athena-core = { path = "../athena-core" }
 athena-git = { path = "../athena-git" }

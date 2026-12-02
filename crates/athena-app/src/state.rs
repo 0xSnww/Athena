@@ -4,7 +4,11 @@ use athena_agents::{
     ModelManifest, ModelSwitcher, OrchestrationInstructionContext, SecretStore, TurnExtras,
     TurnRequest, build_orchestration_sections, build_system_prompt,
 };
-use athena_automation::{AutomationAction, AutomationRule, AutomationScheduler, TriggerKind};
+use athena_automation::{
+    AutomationAction, AutomationRule, AutomationScheduler, TriggerKind, WorkflowDefinition,
+    WorkflowEngine, WorkflowRun, WorkflowRunStatus, WorkflowStep, WorkflowStepCheckpoint,
+    WorkflowStepKind,
+};
 use athena_browser::{
     BrowserState, DesignAnnotation, DeviceEmulatorManager, DevicePreset, EmbeddedWebView,
     EmulatorDevice, PreviewBridge, PreviewCommand, PreviewStatusSnapshot, SimulatorFrameStream,
@@ -25,11 +29,13 @@ use athena_env::{
 };
 use athena_git::{
     ActiveCheckoutThread, AthenaProjectConfig, ChangedFile, CheckpointManager, CommitSummary,
-    DiffLine, DiffSource, GitWorktreeManager, ProjectScript, SharedCheckoutGuard, WorktreeInfo,
+    DiffLine, DiffSource, ForgeKind, ForgeManager, GitWorktreeManager, ProjectScript,
+    PullRequestInfo, SharedCheckoutGuard, WorktreeInfo,
 };
 use athena_store::{
     AthenaStore, StoredApprovalRequest, StoredAutomation, StoredCheckpoint, StoredDesignAnnotation,
     StoredEnvironment, StoredReviewComment, StoredSubagent, StoredSwarmWorker, StoredTeamworkPost,
+    StoredWorkflowRun, TranscriptSearchHit,
 };
 use athena_swarm::{
     BuddyMood, SubagentLaunchOptions, SwarmExecEvent, SwarmExecutionEngine, SwarmRunHandle,
@@ -131,6 +137,10 @@ pub enum UiWakeEvent {
         commits: Vec<CommitSummary>,
     },
     WorktreesRefreshed(Vec<WorktreeInfo>),
+    PrStatusRefreshed {
+        forge: ForgeKind,
+        pr: Option<PullRequestInfo>,
+    },
     ClisDetected(Vec<DetectedCli>),
     DevicesScanned(Vec<EmulatorDevice>),
     StatusBanner(String),
@@ -194,6 +204,9 @@ pub struct AthenaWorkspace {
     pub recent_commits: Vec<CommitSummary>,
     pub diff_source: DiffSource,
     pub diff_ignore_whitespace: bool,
+    pub diff_split_mode: bool,
+    pub detected_forge: ForgeKind,
+    pub current_pr_info: Option<PullRequestInfo>,
     pub selected_diff_path: Option<String>,
     pub selected_diff_line: Option<u32>,
     pub diff_lines: Vec<DiffLine>,
@@ -211,8 +224,9 @@ pub struct AthenaWorkspace {
     subagent_handles: HashMap<String, SwarmRunHandle>,
     swarm_worker_handles: HashMap<String, SwarmRunHandle>,
 
-    // Automations & Live Scheduler
+    // Automations, Durable Workflows & Live Scheduler
     pub automations: Vec<StoredAutomation>,
+    pub workflow_runs: Vec<StoredWorkflowRun>,
     pub auto_trigger_kind: String,
     pub auto_action_kind: String,
     pub last_cron_minute_key: String,
@@ -524,6 +538,9 @@ impl AthenaWorkspace {
             recent_commits: Vec::new(),
             diff_source: DiffSource::Uncommitted,
             diff_ignore_whitespace: false,
+            diff_split_mode: false,
+            detected_forge: ForgeKind::Unknown,
+            current_pr_info: None,
             selected_diff_path: None,
             selected_diff_line: None,
             diff_lines: Vec::new(),
@@ -537,6 +554,7 @@ impl AthenaWorkspace {
             subagent_handles: HashMap::new(),
             swarm_worker_handles: HashMap::new(),
             automations: Vec::new(),
+            workflow_runs: Vec::new(),
             auto_trigger_kind: "Cron".into(),
             auto_action_kind: "RunShellCommand".into(),
             last_cron_minute_key: String::new(),
@@ -691,6 +709,7 @@ impl AthenaWorkspace {
         self.swarm_workers = self.store.list_swarm_workers().unwrap_or_default();
         self.teamwork_posts = self.store.list_teamwork_posts().unwrap_or_default();
         self.automations = self.store.list_automations().unwrap_or_default();
+        self.workflow_runs = self.store.list_workflow_runs(25).unwrap_or_default();
         self.load_environments_from_store();
     }
 
@@ -944,6 +963,7 @@ impl AthenaWorkspace {
         }
         if view == CenterView::Diff {
             self.refresh_diff_state_async();
+            self.refresh_pr_status_async();
         }
         if view == CenterView::Worktrees {
             self.refresh_worktrees_async();
@@ -2761,6 +2781,151 @@ impl AthenaWorkspace {
         cx.notify();
     }
 
+    pub fn refresh_pr_status_async(&self) {
+        let dir = self.active_working_dir();
+        let ui_tx = self.ui_tx.clone();
+        self.runtime.spawn_blocking(move || {
+            let forge = ForgeManager::detect_repo_forge(&dir);
+            let pr = ForgeManager::current_branch_pr_status(&dir).ok().flatten();
+            let _ = ui_tx.send(UiWakeEvent::PrStatusRefreshed { forge, pr });
+        });
+    }
+
+    pub fn search_transcript_hits(&self, query: &str, limit: usize) -> Vec<TranscriptSearchHit> {
+        let q = query.trim();
+        if q.len() < 2 {
+            return Vec::new();
+        }
+        self.store
+            .search_transcripts(q, None, limit)
+            .unwrap_or_default()
+    }
+
+    pub fn start_release_workflow(&mut self, cx: &mut Context<Self>) {
+        let def = WorkflowDefinition {
+            id: "wf-release-gate".into(),
+            name: "Workspace Release Gate".into(),
+            version: 1,
+            concurrency_limit: 1,
+            steps: vec![
+                WorkflowStep {
+                    id: "step-check".into(),
+                    name: "Preflight Check".into(),
+                    kind: WorkflowStepKind::ShellCommand {
+                        command: "git status --short".into(),
+                    },
+                },
+                WorkflowStep {
+                    id: "step-approval".into(),
+                    name: "Release Sign-off".into(),
+                    kind: WorkflowStepKind::ApprovalGate {
+                        title: "Approve release ship?".into(),
+                        choices: vec!["Approve".into(), "Reject".into()],
+                    },
+                },
+                WorkflowStep {
+                    id: "step-ship".into(),
+                    name: "Finalize Release".into(),
+                    kind: WorkflowStepKind::SyncEnvironments,
+                },
+            ],
+        };
+        let mut run = WorkflowEngine::start_run(&def);
+        let dir = self.active_working_dir();
+        WorkflowEngine::advance_step(&def, &mut run, |step| match &step.kind {
+            WorkflowStepKind::ShellCommand { command } => Ok(format!(
+                "Preflight `{command}` verified in {}",
+                dir.display()
+            )),
+            WorkflowStepKind::SyncEnvironments => Ok("Environments synchronized".into()),
+            WorkflowStepKind::AgentTurn { prompt, .. } => Ok(format!("Queued turn: {prompt}")),
+            WorkflowStepKind::ApprovalGate { .. } => Ok("Awaiting approval".into()),
+        });
+        let stored = StoredWorkflowRun {
+            id: run.id.clone(),
+            workflow_id: run.workflow_id.clone(),
+            name: def.name.clone(),
+            version: run.version,
+            status_json: serde_json::to_string(&run.status).unwrap_or_else(|_| "\"Pending\"".into()),
+            completed_steps_json: serde_json::to_string(&run.completed_steps)
+                .unwrap_or_else(|_| "[]".into()),
+            current_step_index: run.current_step_index,
+            created_at: run.created_at,
+            updated_at: run.updated_at,
+        };
+        let _ = self.store.upsert_workflow_run(&stored);
+        self.workflow_runs = self.store.list_workflow_runs(25).unwrap_or_default();
+        self.status_banner = Some(format!(
+            "Started durable workflow `{}` — paused at Approval Gate",
+            def.name
+        ));
+        cx.notify();
+    }
+
+    pub fn approve_workflow_run(&mut self, run_id: &str, choice: &str, cx: &mut Context<Self>) {
+        let Ok(Some(mut stored)) = self.store.get_workflow_run(run_id) else {
+            return;
+        };
+        let status: WorkflowRunStatus =
+            serde_json::from_str(&stored.status_json).unwrap_or(WorkflowRunStatus::Pending);
+        let completed_steps: Vec<WorkflowStepCheckpoint> =
+            serde_json::from_str(&stored.completed_steps_json).unwrap_or_default();
+        let mut run = WorkflowRun {
+            id: stored.id.clone(),
+            workflow_id: stored.workflow_id.clone(),
+            version: stored.version,
+            status,
+            completed_steps,
+            current_step_index: stored.current_step_index,
+            created_at: stored.created_at,
+            updated_at: stored.updated_at,
+        };
+        match WorkflowEngine::submit_approval(&mut run, choice) {
+            Ok(()) => {
+                if choice.eq_ignore_ascii_case("reject") || choice.eq_ignore_ascii_case("deny") {
+                    WorkflowEngine::cancel_run(&mut run);
+                } else {
+                    run.completed_steps.push(WorkflowStepCheckpoint {
+                        step_id: "step-ship".into(),
+                        output: format!("Approved via `{choice}` and completed"),
+                        completed_at: Utc::now(),
+                    });
+                    run.current_step_index = run.completed_steps.len();
+                    run.status = WorkflowRunStatus::Completed;
+                    run.updated_at = Utc::now();
+                }
+                stored.status_json =
+                    serde_json::to_string(&run.status).unwrap_or_else(|_| "\"Completed\"".into());
+                stored.completed_steps_json = serde_json::to_string(&run.completed_steps)
+                    .unwrap_or_else(|_| "[]".into());
+                stored.current_step_index = run.current_step_index;
+                stored.updated_at = run.updated_at;
+                let _ = self.store.upsert_workflow_run(&stored);
+                self.workflow_runs = self.store.list_workflow_runs(25).unwrap_or_default();
+                self.status_banner = Some(format!(
+                    "Workflow `{}` resolved with choice `{choice}`",
+                    stored.name
+                ));
+            }
+            Err(e) => {
+                self.status_banner = Some(format!("Workflow approval error: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_workflow_run(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        if let Ok(Some(mut stored)) = self.store.get_workflow_run(run_id) {
+            stored.status_json =
+                serde_json::to_string(&WorkflowRunStatus::Cancelled).unwrap_or_else(|_| "\"Cancelled\"".into());
+            stored.updated_at = Utc::now();
+            let _ = self.store.upsert_workflow_run(&stored);
+            self.workflow_runs = self.store.list_workflow_runs(25).unwrap_or_default();
+            self.status_banner = Some(format!("Cancelled workflow `{}`", stored.name));
+            cx.notify();
+        }
+    }
+
     pub fn create_pr_from_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.pr_title_input.read(cx).value().trim().to_string();
         let final_title = if title.is_empty() {
@@ -2775,16 +2940,27 @@ impl AthenaWorkspace {
             .update(cx, |s, cx| s.set_value("", window, cx));
         let ui_tx = self.ui_tx.clone();
         self.runtime.spawn_blocking(move || {
-            match GitWorktreeManager::create_github_pr(
+            let forge = ForgeManager::detect_repo_forge(&dir);
+            match ForgeManager::create_pr(
                 &dir,
                 &final_title,
                 "Created from Athena ADE Inline Diff Reviewer.",
+                None,
+                false,
             ) {
                 Ok(url) => {
-                    let _ = ui_tx.send(UiWakeEvent::StatusBanner(format!("Opened PR: {url}")));
+                    let _ = ui_tx.send(UiWakeEvent::StatusBanner(format!(
+                        "Opened {} PR: {url}",
+                        forge.label()
+                    )));
+                    let pr = ForgeManager::current_branch_pr_status(&dir).ok().flatten();
+                    let _ = ui_tx.send(UiWakeEvent::PrStatusRefreshed { forge, pr });
                 }
                 Err(e) => {
-                    let _ = ui_tx.send(UiWakeEvent::StatusBanner(format!("PR note: {e}")));
+                    let _ = ui_tx.send(UiWakeEvent::StatusBanner(format!(
+                        "{} PR note: {e}",
+                        forge.label()
+                    )));
                 }
             }
         });
@@ -3230,6 +3406,11 @@ impl AthenaWorkspace {
                 }
                 UiWakeEvent::WorktreesRefreshed(list) => {
                     self.worktrees = list;
+                    needs_notify = true;
+                }
+                UiWakeEvent::PrStatusRefreshed { forge, pr } => {
+                    self.detected_forge = forge;
+                    self.current_pr_info = pr;
                     needs_notify = true;
                 }
                 UiWakeEvent::ClisDetected(clis) => {

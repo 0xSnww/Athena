@@ -1,9 +1,11 @@
 pub mod checkpoints;
 pub mod config;
+pub mod forge;
 pub mod guard;
 
 pub use checkpoints::{CHECKPOINT_REF_PREFIX, CheckpointManager, CheckpointSnapshot};
 pub use config::{AthenaProjectConfig, ProjectScript};
+pub use forge::*;
 pub use guard::{ActiveCheckoutThread, SharedCheckoutGuard};
 
 use anyhow::{Context, Result, bail};
@@ -50,6 +52,12 @@ pub struct DiffLine {
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
     pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitDiffRow {
+    pub left: Option<DiffLine>,
+    pub right: Option<DiffLine>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -924,6 +932,65 @@ pub fn parse_unified_diff(raw: &str) -> Vec<DiffLine> {
     lines
 }
 
+/// Converts linear unified [`DiffLine`] entries into side-by-side [`SplitDiffRow`] rows.
+///
+/// Consecutive `Remove` and `Add` runs are paired line-by-line across the left and right
+/// columns, `Context` lines populate both sides, and `Header` lines are emitted on the left
+/// column with `right: None`.
+pub fn build_split_diff_rows(lines: &[DiffLine]) -> Vec<SplitDiffRow> {
+    let mut rows = Vec::with_capacity(lines.len());
+    let mut pending_removes: Vec<DiffLine> = Vec::new();
+    let mut pending_adds: Vec<DiffLine> = Vec::new();
+
+    let flush_hunk = |rows: &mut Vec<SplitDiffRow>,
+                      removes: &mut Vec<DiffLine>,
+                      adds: &mut Vec<DiffLine>| {
+        let count = removes.len().max(adds.len());
+        if count == 0 {
+            return;
+        }
+        let mut rem_iter = removes.drain(..);
+        let mut add_iter = adds.drain(..);
+        for _ in 0..count {
+            rows.push(SplitDiffRow {
+                left: rem_iter.next(),
+                right: add_iter.next(),
+            });
+        }
+    };
+
+    for line in lines {
+        match line.kind {
+            DiffLineKind::Remove => {
+                if !pending_adds.is_empty() {
+                    flush_hunk(&mut rows, &mut pending_removes, &mut pending_adds);
+                }
+                pending_removes.push(line.clone());
+            }
+            DiffLineKind::Add => {
+                pending_adds.push(line.clone());
+            }
+            DiffLineKind::Context => {
+                flush_hunk(&mut rows, &mut pending_removes, &mut pending_adds);
+                rows.push(SplitDiffRow {
+                    left: Some(line.clone()),
+                    right: Some(line.clone()),
+                });
+            }
+            DiffLineKind::Header => {
+                flush_hunk(&mut rows, &mut pending_removes, &mut pending_adds);
+                rows.push(SplitDiffRow {
+                    left: Some(line.clone()),
+                    right: None,
+                });
+            }
+        }
+    }
+
+    flush_hunk(&mut rows, &mut pending_removes, &mut pending_adds);
+    rows
+}
+
 fn parse_hunk_header(line: &str) -> Option<(u32, u32)> {
     let after = line.strip_prefix("@@ -")?;
     let (old_s, rest) = after.split_once(' ')?;
@@ -1566,5 +1633,162 @@ branch refs/heads/athena/glass
         assert!(athena_cfg.scripts[0].run_on_settle);
         assert!(athena_cfg.scripts[0].stop_on_settle);
         assert!(!athena_cfg.scripts[0].run_on_worktree_create);
+    }
+
+    #[test]
+    fn build_split_diff_rows_pairs_removes_and_adds_and_aligns_context_and_headers() {
+        let raw = "\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -10,4 +10,5 @@
+ unchanged before
+-old one
+-old two
++new one
++new two
++new three
+ unchanged after
+";
+        let diff_lines = parse_unified_diff(raw);
+        let rows = build_split_diff_rows(&diff_lines);
+
+        // 2 header rows + 1 context + max(2 removes, 3 adds) = 3 change rows + 1 context = 7 rows
+        assert_eq!(rows.len(), 7);
+
+        // Header rows: left holds header, right is None
+        assert_eq!(
+            rows[0].left.as_ref().map(|l| (l.kind, l.text.as_str())),
+            Some((DiffLineKind::Header, "diff --git a/src/lib.rs b/src/lib.rs"))
+        );
+        assert!(rows[0].right.is_none());
+
+        assert_eq!(
+            rows[1].left.as_ref().map(|l| (l.kind, l.text.as_str())),
+            Some((DiffLineKind::Header, "@@ -10,4 +10,5 @@"))
+        );
+        assert!(rows[1].right.is_none());
+
+        // Context row before hunk: populated on both left and right
+        assert_eq!(
+            rows[2].left.as_ref().map(|l| (l.kind, l.old_line, l.new_line, l.text.as_str())),
+            Some((DiffLineKind::Context, Some(10), Some(10), " unchanged before"))
+        );
+        assert_eq!(rows[2].left, rows[2].right);
+
+        // 2 removes paired with 3 adds
+        assert_eq!(
+            rows[3].left.as_ref().map(|l| (l.kind, l.old_line, l.text.as_str())),
+            Some((DiffLineKind::Remove, Some(11), "-old one"))
+        );
+        assert_eq!(
+            rows[3].right.as_ref().map(|l| (l.kind, l.new_line, l.text.as_str())),
+            Some((DiffLineKind::Add, Some(11), "+new one"))
+        );
+
+        assert_eq!(
+            rows[4].left.as_ref().map(|l| (l.kind, l.old_line, l.text.as_str())),
+            Some((DiffLineKind::Remove, Some(12), "-old two"))
+        );
+        assert_eq!(
+            rows[4].right.as_ref().map(|l| (l.kind, l.new_line, l.text.as_str())),
+            Some((DiffLineKind::Add, Some(12), "+new two"))
+        );
+
+        // Third add has no matching remove on the left
+        assert!(rows[5].left.is_none());
+        assert_eq!(
+            rows[5].right.as_ref().map(|l| (l.kind, l.new_line, l.text.as_str())),
+            Some((DiffLineKind::Add, Some(13), "+new three"))
+        );
+
+        // Context row after hunk
+        assert_eq!(
+            rows[6].left.as_ref().map(|l| (l.kind, l.old_line, l.new_line, l.text.as_str())),
+            Some((DiffLineKind::Context, Some(13), Some(14), " unchanged after"))
+        );
+        assert_eq!(rows[6].left, rows[6].right);
+    }
+
+    #[test]
+    fn build_split_diff_rows_handles_pure_context_and_excess_removes() {
+        let context_only = vec![
+            DiffLine {
+                kind: DiffLineKind::Context,
+                old_line: Some(1),
+                new_line: Some(1),
+                text: " line a".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Context,
+                old_line: Some(2),
+                new_line: Some(2),
+                text: " line b".into(),
+            },
+        ];
+        let ctx_rows = build_split_diff_rows(&context_only);
+        assert_eq!(ctx_rows.len(), 2);
+        assert_eq!(ctx_rows[0].left, Some(context_only[0].clone()));
+        assert_eq!(ctx_rows[0].right, Some(context_only[0].clone()));
+        assert_eq!(ctx_rows[1].left, Some(context_only[1].clone()));
+        assert_eq!(ctx_rows[1].right, Some(context_only[1].clone()));
+
+        let excess_removes = vec![
+            DiffLine {
+                kind: DiffLineKind::Remove,
+                old_line: Some(1),
+                new_line: None,
+                text: "-a".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Remove,
+                old_line: Some(2),
+                new_line: None,
+                text: "-b".into(),
+            },
+            DiffLine {
+                kind: DiffLineKind::Add,
+                old_line: None,
+                new_line: Some(1),
+                text: "+c".into(),
+            },
+        ];
+        let rem_rows = build_split_diff_rows(&excess_removes);
+        assert_eq!(rem_rows.len(), 2);
+        assert_eq!(rem_rows[0].left.as_ref().unwrap().text, "-a");
+        assert_eq!(rem_rows[0].right.as_ref().unwrap().text, "+c");
+        assert_eq!(rem_rows[1].left.as_ref().unwrap().text, "-b");
+        assert!(rem_rows[1].right.is_none());
+    }
+
+    #[test]
+    fn forge_manager_detects_repo_remote_and_reports_actionable_errors() {
+        let repo = TempRepo::new("forge_detect");
+
+        // No remote configured -> Unknown
+        assert_eq!(ForgeManager::detect_repo_forge(repo.path()), ForgeKind::Unknown);
+        let unknown_err = ForgeManager::create_pr(repo.path(), "Title", "Body", None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(unknown_err.contains("no remote configured"));
+
+        // Add Bitbucket origin -> detected as Bitbucket, create_pr returns actionable error with URL
+        repo.git(&["remote", "add", "origin", "git@bitbucket.org:athena/app.git"]);
+        assert_eq!(ForgeManager::detect_repo_forge(repo.path()), ForgeKind::Bitbucket);
+        let bb_err = ForgeManager::create_pr(repo.path(), "Title", "Body", Some("main"), true)
+            .unwrap_err()
+            .to_string();
+        assert!(bb_err.contains("Bitbucket"));
+        assert!(bb_err.contains("git@bitbucket.org:athena/app.git"));
+
+        // Switch origin to self-hosted GitLab
+        repo.git(&["remote", "set-url", "origin", "https://gitlab.example.com/team/app.git"]);
+        assert_eq!(ForgeManager::detect_repo_forge(repo.path()), ForgeKind::GitLab);
+
+        // Switch origin to Codeberg (Forgejo)
+        repo.git(&["remote", "set-url", "origin", "ssh://git@codeberg.org/team/app.git"]);
+        assert_eq!(ForgeManager::detect_repo_forge(repo.path()), ForgeKind::Forgejo);
+
+        // Switch origin to GitHub
+        repo.git(&["remote", "set-url", "origin", "git@github.com:team/app.git"]);
+        assert_eq!(ForgeManager::detect_repo_forge(repo.path()), ForgeKind::GitHub);
     }
 }

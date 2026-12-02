@@ -1,6 +1,7 @@
 use crate::state::AthenaWorkspace;
 use crate::theme::AthenaTheme;
 use crate::widgets::{glass_card, glass_pill_btn, square_icon_btn, status_badge};
+use athena_automation::WorkflowRunStatus;
 use gpui_kit::component::input::Input;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
@@ -232,6 +233,153 @@ pub fn render_automations(
         );
     }
 
+    // Durable Multi-Stage Workflows (SQLite-persisted with Approval Gates)
+    let mut workflows_panel = glass_card()
+        .p(px(11.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(AthenaTheme::text_primary())
+                                .child("Durable Workflows & Approval Gates"),
+                        )
+                        .child(status_badge(
+                            format!("{} runs persisted", ws.workflow_runs.len()),
+                            AthenaTheme::accent_indigo(),
+                        )),
+                )
+                .child(
+                    glass_pill_btn(
+                        "start-release-wf-btn",
+                        "+ Start Release Gate Workflow",
+                        true,
+                        Some(AthenaTheme::accent_cyan()),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_release_workflow(cx);
+                    })),
+                ),
+        );
+
+    if ws.workflow_runs.is_empty() {
+        workflows_panel = workflows_panel.child(
+            div()
+                .text_xs()
+                .text_color(AthenaTheme::text_muted())
+                .child("No durable workflow runs yet. Launch a Release Gate workflow or trigger via `athena workflow start` / MCP."),
+        );
+    } else {
+        for (wf_idx, wf) in ws.workflow_runs.iter().take(6).enumerate() {
+            let status: WorkflowRunStatus =
+                serde_json::from_str(&wf.status_json).unwrap_or(WorkflowRunStatus::Pending);
+            let (status_label, status_color) = match &status {
+                WorkflowRunStatus::Pending => ("Pending".to_string(), AthenaTheme::text_muted()),
+                WorkflowRunStatus::Running => ("Running".to_string(), AthenaTheme::accent_cyan()),
+                WorkflowRunStatus::WaitingForApproval { title, .. } => (
+                    format!("Awaiting Approval: {title}"),
+                    AthenaTheme::status_amber(),
+                ),
+                WorkflowRunStatus::Completed => {
+                    ("Completed".to_string(), AthenaTheme::status_emerald())
+                }
+                WorkflowRunStatus::Failed { error } => {
+                    (format!("Failed: {error}"), AthenaTheme::status_rose())
+                }
+                WorkflowRunStatus::Cancelled => {
+                    ("Cancelled".to_string(), AthenaTheme::text_muted())
+                }
+            };
+            let mut action_row = div().flex().items_center().gap(px(6.0));
+            if let WorkflowRunStatus::WaitingForApproval { choices, .. } = &status {
+                for (c_idx, choice) in choices.iter().enumerate() {
+                    let rid = wf.id.clone();
+                    let ch = choice.clone();
+                    let is_approve = !ch.eq_ignore_ascii_case("reject") && !ch.eq_ignore_ascii_case("deny");
+                    action_row = action_row.child(
+                        glass_pill_btn(
+                            ("wf-choice", wf_idx * 16 + c_idx),
+                            ch.clone(),
+                            is_approve,
+                            Some(if is_approve {
+                                AthenaTheme::status_emerald()
+                            } else {
+                                AthenaTheme::status_rose()
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.approve_workflow_run(&rid, &ch, cx);
+                        })),
+                    );
+                }
+            }
+            if !matches!(status, WorkflowRunStatus::Completed | WorkflowRunStatus::Cancelled) {
+                let rid_cancel = wf.id.clone();
+                action_row = action_row.child(
+                    square_icon_btn(("wf-cancel", wf_idx), "×", false, 24.0).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.cancel_workflow_run(&rid_cancel, cx);
+                        }),
+                    ),
+                );
+            }
+            workflows_panel = workflows_panel.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(AthenaTheme::shell_bg())
+                    .border_1()
+                    .border_color(AthenaTheme::border_hairline())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(AthenaTheme::text_primary())
+                                            .child(format!("{} (v{})", wf.name, wf.version)),
+                                    )
+                                    .child(status_badge(status_label, status_color)),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_xs()
+                                    .text_color(AthenaTheme::text_muted())
+                                    .child(format!(
+                                        "id: {} · step index: {}",
+                                        wf.id, wf.current_step_index
+                                    )),
+                            ),
+                    )
+                    .child(action_row),
+            );
+        }
+    }
+
     div()
         .flex_1()
         .h_full()
@@ -240,6 +388,7 @@ pub fn render_automations(
         .flex_col()
         .gap(px(10.0))
         .child(header)
+        .child(workflows_panel)
         .child(create_form)
         .child(list)
         .into_any_element()

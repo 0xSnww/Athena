@@ -361,7 +361,7 @@ mod tests {
             }))
             .await;
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 23);
+        assert_eq!(tools.len(), 31);
 
         let names: Vec<&str> = tools
             .iter()
@@ -372,12 +372,20 @@ mod tests {
             "athena_thread_read",
             "athena_thread_launch",
             "athena_thread_send",
+            "athena_thread_search",
             "athena_delegate_task",
             "athena_task_status",
             "athena_task_cancel",
             "athena_orchestrator_capabilities",
             "athena_worktree_list",
             "athena_worktree_create",
+            "athena_pr_list",
+            "athena_pr_status",
+            "athena_pr_create",
+            "athena_workflow_list",
+            "athena_workflow_start",
+            "athena_workflow_approve",
+            "athena_workflow_cancel",
             "athena_teamwork_post",
             "athena_browser_inspect",
             "athena_preview_status",
@@ -394,6 +402,88 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing tool schema: {expected}");
         }
+    }
+
+    #[tokio::test]
+    async fn thread_search_and_durable_workflow_tools_roundtrip() {
+        let server = test_server(McpAuthConfig::default());
+        let model = ModelRef::default_catalog().remove(0);
+        let thread = Thread::new("proj-search", "Release Checklist", model, "env-local");
+        server.store.upsert_thread(&thread).unwrap();
+        server
+            .store
+            .append_chat_item(
+                &thread.id,
+                ChatItemKind::UserMessage {
+                    text: "Verify multi-forge split diff rendering".into(),
+                },
+            )
+            .unwrap();
+
+        let search_resp = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_thread_search",
+                    "arguments": { "query": "multi-forge", "limit": 10 }
+                }
+            }))
+            .await;
+        let (search_data, is_err) = parse_tool_payload(&search_resp);
+        assert!(!is_err);
+        assert_eq!(search_data["count"], 1);
+        assert_eq!(search_data["hits"][0]["thread_id"], thread.id);
+
+        // Start durable workflow -> pauses at ApprovalGate
+        let start_resp = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_workflow_start",
+                    "arguments": { "name": "Ship v0.2" }
+                }
+            }))
+            .await;
+        let (started, is_err) = parse_tool_payload(&start_resp);
+        assert!(!is_err);
+        let run_id = started["id"].as_str().unwrap().to_string();
+        assert!(started["status"]["WaitingForApproval"].is_object());
+
+        // Approve workflow -> transitions to Completed
+        let approve_resp = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_workflow_approve",
+                    "arguments": { "run_id": run_id, "choice": "Approve" }
+                }
+            }))
+            .await;
+        let (approved, is_err) = parse_tool_payload(&approve_resp);
+        assert!(!is_err);
+        assert_eq!(approved["status"], "Completed");
+
+        // List workflows -> contains our completed run
+        let list_resp = server
+            .handle_json_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "athena_workflow_list",
+                    "arguments": {}
+                }
+            }))
+            .await;
+        let (listed, is_err) = parse_tool_payload(&list_resp);
+        assert!(!is_err);
+        assert_eq!(listed["count"], 1);
     }
 
     #[tokio::test]

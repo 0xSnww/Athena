@@ -56,11 +56,22 @@ pub fn render_command_palette(
         ));
     }
 
-    let filtered: Vec<_> = entries
+    let mut filtered: Vec<_> = entries
         .into_iter()
         .filter(|(label, _, _)| query.is_empty() || label.to_lowercase().contains(&query))
-        .take(10)
+        .take(8)
         .collect();
+
+    if query.len() >= 2 {
+        for hit in ws.search_transcript_hits(&query, 6) {
+            let clean_snip: String = hit.snippet.chars().take(68).collect();
+            filtered.push((
+                format!("Transcript [{}]: {}", hit.thread_title, clean_snip),
+                format!("#{}", hit.seq),
+                PaletteAction::SelectThread(hit.thread_id),
+            ));
+        }
+    }
 
     let mut list = div().flex().flex_col().gap(px(4.0));
     for (idx, (label, tag, action)) in filtered.into_iter().enumerate() {

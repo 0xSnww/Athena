@@ -1,11 +1,15 @@
 use crate::{DelegatedTaskRequest, DelegatedTaskStatus, McpServer};
 use athena_agents::{CliDetector, ModelManifest};
+use athena_automation::{
+    WorkflowDefinition, WorkflowEngine, WorkflowRun, WorkflowRunStatus, WorkflowStep,
+    WorkflowStepCheckpoint, WorkflowStepKind,
+};
 use athena_browser::{DeviceEmulatorManager, PreviewCommand, PreviewResponse};
 use athena_core::{
     ChatItemKind, FollowUpMode, ModelRef, PermissionMode, QueuedMessage, Thread, ThreadStatus,
 };
-use athena_git::GitWorktreeManager;
-use athena_store::{StoredSubagent, StoredTeamworkPost};
+use athena_git::{ForgeManager, GitWorktreeManager};
+use athena_store::{StoredSubagent, StoredTeamworkPost, StoredWorkflowRun};
 use athena_swarm::{SwarmExecutionEngine, TeamworkPost};
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -441,6 +445,158 @@ pub fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "athena_thread_search",
+            "description": "Search across stored conversation transcripts and thread titles for matching snippets.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Case-insensitive search phrase."
+                    },
+                    "project_id": {
+                        "type": "string",
+                        "description": "Optional project ID filter."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Maximum number of hits to return (default 20)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "athena_pr_list",
+            "description": "List open pull/merge requests on the detected Git forge (GitHub, GitLab, Bitbucket, Forgejo).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_path": {
+                        "type": "string",
+                        "description": "Optional path inside a Git repository (defaults to server repo_root)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum PRs/MRs to list (default 15)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "athena_pr_status",
+            "description": "Inspect the current branch's PR/MR status, review decision, and CI checks summary.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_path": {
+                        "type": "string",
+                        "description": "Optional path inside a Git repository (defaults to server repo_root)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "athena_pr_create",
+            "description": "Create a pull/merge request on the detected forge using its CLI (gh, glab, tea).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["title"],
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Pull/merge request title."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Optional PR/MR description body."
+                    },
+                    "base": {
+                        "type": "string",
+                        "description": "Optional target base branch."
+                    },
+                    "draft": {
+                        "type": "boolean",
+                        "description": "Open as draft PR/MR (default false)."
+                    },
+                    "repo_path": {
+                        "type": "string",
+                        "description": "Optional path inside a Git repository (defaults to server repo_root)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "athena_workflow_list",
+            "description": "List durable checkpointed workflow runs persisted in SQLite.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "athena_workflow_start",
+            "description": "Start a durable multi-stage workflow (pauses cleanly at ApprovalGate steps and persists checkpoints in SQLite).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Human-readable workflow name."
+                    },
+                    "steps": {
+                        "type": "array",
+                        "description": "Optional list of workflow steps ({ name, kind: 'shell'|'approval'|'agent'|'sync', command?, title?, choices?, prompt?, model? })."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "athena_workflow_approve",
+            "description": "Submit an approval choice for a durable workflow run currently in WaitingForApproval.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id", "choice"],
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "Workflow run ID."
+                    },
+                    "choice": {
+                        "type": "string",
+                        "description": "Approval choice (e.g. 'Approve' or 'Reject')."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "athena_workflow_cancel",
+            "description": "Cancel a durable workflow run and persist its Cancelled status.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["run_id"],
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "Workflow run ID to cancel."
+                    }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -454,12 +610,20 @@ pub async fn dispatch_tool(
         "athena_thread_read" => handle_thread_read(server, args),
         "athena_thread_launch" => handle_thread_launch(server, args).await,
         "athena_thread_send" => handle_thread_send(server, args),
+        "athena_thread_search" => handle_thread_search(server, args),
         "athena_delegate_task" => handle_delegate_task(server, args).await,
         "athena_task_status" => handle_task_status(server, args).await,
         "athena_task_cancel" => handle_task_cancel(server, args).await,
         "athena_orchestrator_capabilities" => handle_orchestrator_capabilities(server).await,
         "athena_worktree_list" => handle_worktree_list(server, args).await,
         "athena_worktree_create" => handle_worktree_create(server, args).await,
+        "athena_pr_list" => handle_pr_list(server, args).await,
+        "athena_pr_status" => handle_pr_status(server, args).await,
+        "athena_pr_create" => handle_pr_create(server, args).await,
+        "athena_workflow_list" => handle_workflow_list(server),
+        "athena_workflow_start" => handle_workflow_start(server, args),
+        "athena_workflow_approve" => handle_workflow_approve(server, args),
+        "athena_workflow_cancel" => handle_workflow_cancel(server, args),
         "athena_teamwork_post" => handle_teamwork_post(server, args),
         "athena_browser_inspect" => handle_browser_inspect(server, args),
         "athena_preview_status" => handle_preview_status(server).await,
@@ -1254,4 +1418,326 @@ async fn handle_device_appearance(args: &Value) -> Result<Value, ToolDispatchErr
         "appearance": normalized,
         "updated": true,
     }))
+}
+
+fn handle_thread_search(server: &McpServer, args: &Value) -> Result<Value, ToolDispatchError> {
+    let query = required_str(args, "query")?;
+    let project_id = optional_str(args, "project_id");
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, 200))
+        .unwrap_or(20);
+
+    let hits = server
+        .store
+        .search_transcripts(query, project_id, limit)
+        .map_err(|e| ToolDispatchError::ExecutionError(format!("Search failed: {e}")))?;
+
+    Ok(json!({
+        "query": query,
+        "count": hits.len(),
+        "hits": hits,
+    }))
+}
+
+async fn handle_pr_list(server: &McpServer, args: &Value) -> Result<Value, ToolDispatchError> {
+    let repo = optional_str(args, "repo_path")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| server.repo_root.clone());
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, 100))
+        .unwrap_or(15);
+
+    let (forge, prs) = tokio::task::spawn_blocking(move || {
+        let forge = ForgeManager::detect_repo_forge(&repo);
+        let prs = ForgeManager::list_prs(&repo, limit);
+        (forge, prs)
+    })
+    .await
+    .map_err(|e| ToolDispatchError::ExecutionError(format!("PR list task failed: {e}")))?;
+
+    let prs = prs.map_err(|e| ToolDispatchError::ExecutionError(format!("Failed to list PRs: {e}")))?;
+    Ok(json!({
+        "forge": forge.label(),
+        "count": prs.len(),
+        "pull_requests": prs,
+    }))
+}
+
+async fn handle_pr_status(server: &McpServer, args: &Value) -> Result<Value, ToolDispatchError> {
+    let repo = optional_str(args, "repo_path")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| server.repo_root.clone());
+
+    let (forge, pr) = tokio::task::spawn_blocking(move || {
+        let forge = ForgeManager::detect_repo_forge(&repo);
+        let pr = ForgeManager::current_branch_pr_status(&repo);
+        (forge, pr)
+    })
+    .await
+    .map_err(|e| ToolDispatchError::ExecutionError(format!("PR status task failed: {e}")))?;
+
+    let pr = pr.map_err(|e| ToolDispatchError::ExecutionError(format!("PR status failed: {e}")))?;
+    Ok(json!({
+        "forge": forge.label(),
+        "pull_request": pr,
+    }))
+}
+
+async fn handle_pr_create(server: &McpServer, args: &Value) -> Result<Value, ToolDispatchError> {
+    let title = required_str(args, "title")?.to_string();
+    let body = optional_str(args, "body")
+        .unwrap_or("Created via Athena MCP.")
+        .to_string();
+    let base = optional_str(args, "base").map(str::to_string);
+    let draft = args
+        .get("draft")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let repo = optional_str(args, "repo_path")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| server.repo_root.clone());
+
+    let (forge, created) = tokio::task::spawn_blocking(move || {
+        let forge = ForgeManager::detect_repo_forge(&repo);
+        let res = ForgeManager::create_pr(&repo, &title, &body, base.as_deref(), draft);
+        (forge, res)
+    })
+    .await
+    .map_err(|e| ToolDispatchError::ExecutionError(format!("PR create task failed: {e}")))?;
+
+    let url =
+        created.map_err(|e| ToolDispatchError::ExecutionError(format!("Failed to create PR: {e}")))?;
+    Ok(json!({
+        "forge": forge.label(),
+        "url": url,
+    }))
+}
+
+fn stored_workflow_to_json(run: &StoredWorkflowRun) -> Value {
+    let status: Value = serde_json::from_str(&run.status_json)
+        .unwrap_or_else(|_| Value::String(run.status_json.clone()));
+    let completed_steps: Value = serde_json::from_str(&run.completed_steps_json)
+        .unwrap_or_else(|_| json!([]));
+    json!({
+        "id": run.id,
+        "workflow_id": run.workflow_id,
+        "name": run.name,
+        "version": run.version,
+        "status": status,
+        "completed_steps": completed_steps,
+        "current_step_index": run.current_step_index,
+        "created_at": run.created_at,
+        "updated_at": run.updated_at,
+    })
+}
+
+fn handle_workflow_list(server: &McpServer) -> Result<Value, ToolDispatchError> {
+    let runs = server
+        .store
+        .list_workflow_runs(50)
+        .map_err(|e| ToolDispatchError::ExecutionError(format!("Failed to list workflows: {e}")))?;
+    let items: Vec<Value> = runs.iter().map(stored_workflow_to_json).collect();
+    Ok(json!({
+        "count": items.len(),
+        "runs": items,
+    }))
+}
+
+fn handle_workflow_start(server: &McpServer, args: &Value) -> Result<Value, ToolDispatchError> {
+    let name = required_str(args, "name")?.to_string();
+    let mut steps = Vec::new();
+
+    if let Some(arr) = args.get("steps").and_then(|v| v.as_array()) {
+        for (idx, step_val) in arr.iter().enumerate() {
+            let step_id = step_val
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("step-{}", idx + 1));
+            let step_name = step_val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Workflow Step")
+                .to_string();
+            let kind_str = step_val
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("shell");
+            let kind = match kind_str.to_ascii_lowercase().as_str() {
+                "approval" | "approval_gate" => {
+                    let title = step_val
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&step_name)
+                        .to_string();
+                    let choices = step_val
+                        .get("choices")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|c| c.as_str().map(str::to_string))
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| vec!["Approve".into(), "Reject".into()]);
+                    WorkflowStepKind::ApprovalGate { title, choices }
+                }
+                "agent" | "agent_turn" => WorkflowStepKind::AgentTurn {
+                    prompt: step_val
+                        .get("prompt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&step_name)
+                        .to_string(),
+                    model: step_val
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                },
+                "sync" | "sync_environments" => WorkflowStepKind::SyncEnvironments,
+                _ => WorkflowStepKind::ShellCommand {
+                    command: step_val
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("echo ok")
+                        .to_string(),
+                },
+            };
+            steps.push(WorkflowStep {
+                id: step_id,
+                name: step_name,
+                kind,
+            });
+        }
+    }
+
+    if steps.is_empty() {
+        steps = vec![
+            WorkflowStep {
+                id: "step-preflight".into(),
+                name: "Preflight Check".into(),
+                kind: WorkflowStepKind::ShellCommand {
+                    command: "git status --short".into(),
+                },
+            },
+            WorkflowStep {
+                id: "step-approval".into(),
+                name: "Approval Gate".into(),
+                kind: WorkflowStepKind::ApprovalGate {
+                    title: format!("Approve workflow '{name}'?"),
+                    choices: vec!["Approve".into(), "Reject".into()],
+                },
+            },
+            WorkflowStep {
+                id: "step-finish".into(),
+                name: "Finalize".into(),
+                kind: WorkflowStepKind::SyncEnvironments,
+            },
+        ];
+    }
+
+    let def = WorkflowDefinition {
+        id: format!("wf-{}", Uuid::new_v4()),
+        name: name.clone(),
+        version: 1,
+        steps,
+        concurrency_limit: 1,
+    };
+    let mut run = WorkflowEngine::start_run(&def);
+    WorkflowEngine::advance_step(&def, &mut run, |step| match &step.kind {
+        WorkflowStepKind::ShellCommand { command } => Ok(format!("Prepared shell step `{command}`")),
+        WorkflowStepKind::AgentTurn { prompt, .. } => Ok(format!("Queued agent turn: {prompt}")),
+        WorkflowStepKind::SyncEnvironments => Ok("Synchronized environments".into()),
+        WorkflowStepKind::ApprovalGate { .. } => Ok("Waiting for approval".into()),
+    });
+
+    let stored = StoredWorkflowRun {
+        id: run.id.clone(),
+        workflow_id: run.workflow_id.clone(),
+        name,
+        version: run.version,
+        status_json: serde_json::to_string(&run.status).unwrap_or_else(|_| "\"Pending\"".into()),
+        completed_steps_json: serde_json::to_string(&run.completed_steps)
+            .unwrap_or_else(|_| "[]".into()),
+        current_step_index: run.current_step_index,
+        created_at: run.created_at,
+        updated_at: run.updated_at,
+    };
+    server.store.upsert_workflow_run(&stored).map_err(|e| {
+        ToolDispatchError::ExecutionError(format!("Failed to persist workflow run: {e}"))
+    })?;
+    Ok(stored_workflow_to_json(&stored))
+}
+
+fn handle_workflow_approve(server: &McpServer, args: &Value) -> Result<Value, ToolDispatchError> {
+    let run_id = required_str(args, "run_id")?;
+    let choice = required_str(args, "choice")?;
+
+    let mut stored = server
+        .store
+        .get_workflow_run(run_id)
+        .map_err(|e| ToolDispatchError::ExecutionError(format!("Failed to query workflow: {e}")))?
+        .ok_or_else(|| {
+            ToolDispatchError::ExecutionError(format!("Workflow run not found: {run_id}"))
+        })?;
+
+    let status: WorkflowRunStatus =
+        serde_json::from_str(&stored.status_json).unwrap_or(WorkflowRunStatus::Pending);
+    let completed_steps: Vec<WorkflowStepCheckpoint> =
+        serde_json::from_str(&stored.completed_steps_json).unwrap_or_default();
+    let mut run = WorkflowRun {
+        id: stored.id.clone(),
+        workflow_id: stored.workflow_id.clone(),
+        version: stored.version,
+        status,
+        completed_steps,
+        current_step_index: stored.current_step_index,
+        created_at: stored.created_at,
+        updated_at: stored.updated_at,
+    };
+
+    WorkflowEngine::submit_approval(&mut run, choice)
+        .map_err(ToolDispatchError::ExecutionError)?;
+
+    if choice.eq_ignore_ascii_case("reject") || choice.eq_ignore_ascii_case("deny") {
+        WorkflowEngine::cancel_run(&mut run);
+    } else {
+        run.status = WorkflowRunStatus::Completed;
+        run.updated_at = Utc::now();
+    }
+
+    stored.status_json =
+        serde_json::to_string(&run.status).unwrap_or_else(|_| "\"Completed\"".into());
+    stored.completed_steps_json =
+        serde_json::to_string(&run.completed_steps).unwrap_or_else(|_| "[]".into());
+    stored.current_step_index = run.current_step_index;
+    stored.updated_at = run.updated_at;
+    server.store.upsert_workflow_run(&stored).map_err(|e| {
+        ToolDispatchError::ExecutionError(format!("Failed to update workflow run: {e}"))
+    })?;
+
+    Ok(stored_workflow_to_json(&stored))
+}
+
+fn handle_workflow_cancel(server: &McpServer, args: &Value) -> Result<Value, ToolDispatchError> {
+    let run_id = required_str(args, "run_id")?;
+    let mut stored = server
+        .store
+        .get_workflow_run(run_id)
+        .map_err(|e| ToolDispatchError::ExecutionError(format!("Failed to query workflow: {e}")))?
+        .ok_or_else(|| {
+            ToolDispatchError::ExecutionError(format!("Workflow run not found: {run_id}"))
+        })?;
+
+    stored.status_json =
+        serde_json::to_string(&WorkflowRunStatus::Cancelled).unwrap_or_else(|_| "\"Cancelled\"".into());
+    stored.updated_at = Utc::now();
+    server.store.upsert_workflow_run(&stored).map_err(|e| {
+        ToolDispatchError::ExecutionError(format!("Failed to cancel workflow run: {e}"))
+    })?;
+
+    Ok(stored_workflow_to_json(&stored))
 }

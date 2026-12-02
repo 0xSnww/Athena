@@ -640,6 +640,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "athena-agents",
+ "athena-automation",
  "athena-browser",
  "athena-core",
  "athena-git",

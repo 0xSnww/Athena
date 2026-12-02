@@ -13,7 +13,7 @@ use athena_env::{
     TaskRequirements, discover_tailscale_nodes, load_user_ssh_hosts, ssh_entry_to_environment,
     tailscale_node_to_environment,
 };
-use athena_git::GitWorktreeManager;
+use athena_git::{ForgeManager, GitWorktreeManager};
 use athena_mcp::{LocalDelegationRuntime, McpAuthConfig, McpServer};
 use athena_store::{AthenaStore, StoredCheckpoint};
 use athena_tui::AthenaTuiApp;
@@ -122,6 +122,93 @@ enum Commands {
         /// Thread ID whose checkpoints should be listed
         thread_id: String,
         /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search stored conversation transcripts and thread titles
+    Search {
+        /// Case-insensitive search query
+        query: String,
+        /// Optional project ID filter
+        #[arg(long)]
+        project: Option<String>,
+        /// Maximum number of matches to return
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Multi-forge Pull/Merge Request inspection & creation (GitHub, GitLab, Bitbucket, Forgejo)
+    Pr {
+        #[command(subcommand)]
+        action: PrAction,
+    },
+    /// Manage durable checkpointed workflows & approval gates
+    Workflow {
+        #[command(subcommand)]
+        action: WorkflowAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum PrAction {
+    /// List open PRs/MRs on the detected forge
+    List {
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the current branch's PR/MR status & CI checks
+    Status {
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open a PR/MR on the detected forge
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        draft: bool,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkflowAction {
+    /// List persisted workflow runs
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a new durable workflow with an Approval Gate
+    Start {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Approve or reject a workflow currently waiting at an Approval Gate
+    Approve {
+        run_id: String,
+        choice: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a workflow run
+    Cancel {
+        run_id: String,
         #[arg(long)]
         json: bool,
     },
@@ -1186,6 +1273,157 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Search {
+            query,
+            project,
+            limit,
+            json: json_out,
+        } => {
+            let hits = store.search_transcripts(&query, project.as_deref(), limit)?;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "query": query,
+                        "count": hits.len(),
+                        "hits": hits,
+                    }))?
+                );
+            } else {
+                println!("=== Transcript Search: '{}' ({} hits) ===", query, hits.len());
+                if hits.is_empty() {
+                    println!("  (no matching transcript messages)");
+                }
+                for hit in &hits {
+                    println!(
+                        "  • [{} #{}] ({}) {}",
+                        hit.thread_title, hit.seq, hit.thread_id, hit.snippet
+                    );
+                }
+            }
+        }
+        Commands::Pr { action } => match action {
+            PrAction::List {
+                repo,
+                limit,
+                json: json_out,
+            } => {
+                let dir = resolve_repo_path(repo);
+                let forge = ForgeManager::detect_repo_forge(&dir);
+                let prs = ForgeManager::list_prs(&dir, limit)?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "forge": forge.label(),
+                            "count": prs.len(),
+                            "pull_requests": prs,
+                        }))?
+                    );
+                } else {
+                    println!("=== {} Pull/Merge Requests ({}) ===", forge.label(), prs.len());
+                    for pr in &prs {
+                        println!(
+                            "  • #{} [{}] {} ({} -> {})  {}",
+                            pr.number, pr.state, pr.title, pr.head_branch, pr.base_branch, pr.url
+                        );
+                    }
+                }
+            }
+            PrAction::Status {
+                repo,
+                json: json_out,
+            } => {
+                let dir = resolve_repo_path(repo);
+                let forge = ForgeManager::detect_repo_forge(&dir);
+                let pr = ForgeManager::current_branch_pr_status(&dir)?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "forge": forge.label(),
+                            "pull_request": pr,
+                        }))?
+                    );
+                } else if let Some(pr) = pr {
+                    println!(
+                        "{} #{} [{}] — {}",
+                        pr.forge.label(),
+                        pr.number,
+                        pr.state,
+                        pr.title
+                    );
+                    println!("  URL    : {}", pr.url);
+                    println!("  Branch : {} -> {}", pr.head_branch, pr.base_branch);
+                    if !pr.checks_summary.is_empty() {
+                        println!("  Checks : {}", pr.checks_summary);
+                    }
+                } else {
+                    println!("No open {} PR/MR found for current branch.", forge.label());
+                }
+            }
+            PrAction::Create {
+                title,
+                body,
+                base,
+                draft,
+                repo,
+                json: json_out,
+            } => {
+                let dir = resolve_repo_path(repo);
+                let forge = ForgeManager::detect_repo_forge(&dir);
+                let url = ForgeManager::create_pr(
+                    &dir,
+                    &title,
+                    body.as_deref().unwrap_or("Created via Athena CLI."),
+                    base.as_deref(),
+                    draft,
+                )?;
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "forge": forge.label(),
+                            "url": url,
+                        }))?
+                    );
+                } else {
+                    println!("Opened {} PR/MR: {url}", forge.label());
+                }
+            }
+        },
+        Commands::Workflow { action } => {
+            let repo_root = resolve_repo_path(None);
+            let (tool, args_val, print_json) = match action {
+                WorkflowAction::List { json } => ("athena_workflow_list", json!({}), json),
+                WorkflowAction::Start { name, json } => (
+                    "athena_workflow_start",
+                    json!({ "name": name }),
+                    json,
+                ),
+                WorkflowAction::Approve {
+                    run_id,
+                    choice,
+                    json,
+                } => (
+                    "athena_workflow_approve",
+                    json!({ "run_id": run_id, "choice": choice }),
+                    json,
+                ),
+                WorkflowAction::Cancel { run_id, json } => (
+                    "athena_workflow_cancel",
+                    json!({ "run_id": run_id }),
+                    json,
+                ),
+            };
+            let args_str = args_val.to_string();
+            let out = run_mcp_call(store, repo_root, tool, Some(&args_str), false).await?;
+            if print_json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            }
+        }
     }
 
     Ok(())
@@ -1451,6 +1689,36 @@ mod tests {
             }
             _ => panic!("expected Thread List"),
         }
+
+        let search_cmd = Cli::try_parse_from([
+            "athena",
+            "search",
+            "split diff",
+            "--limit",
+            "5",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            search_cmd.command,
+            Some(Commands::Search { limit: 5, json: true, .. })
+        ));
+
+        let pr_cmd = Cli::try_parse_from(["athena", "pr", "status", "--json"]).unwrap();
+        assert!(matches!(
+            pr_cmd.command,
+            Some(Commands::Pr {
+                action: PrAction::Status { json: true, .. }
+            })
+        ));
+
+        let wf_cmd = Cli::try_parse_from(["athena", "workflow", "start", "Release Gate"]).unwrap();
+        assert!(matches!(
+            wf_cmd.command,
+            Some(Commands::Workflow {
+                action: WorkflowAction::Start { .. }
+            })
+        ));
     }
 
     #[tokio::test]

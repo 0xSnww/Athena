@@ -239,6 +239,34 @@ impl InteractivePtySession {
         styled_rows_from_screen(p.screen())
     }
 
+    /// Adjusts the VT100 scrollback viewport offset (positive scrolls up into history, negative scrolls toward live).
+    pub fn scroll_scrollback(&self, delta: isize) -> usize {
+        let Ok(mut p) = self.parser.lock() else {
+            return 0;
+        };
+        let current = p.screen().scrollback();
+        let next = if delta >= 0 {
+            current.saturating_add(delta as usize)
+        } else {
+            current.saturating_sub(delta.unsigned_abs())
+        };
+        p.screen_mut().set_scrollback(next);
+        p.screen().scrollback()
+    }
+
+    pub fn scrollback_offset(&self) -> usize {
+        self.parser
+            .lock()
+            .map(|p| p.screen().scrollback())
+            .unwrap_or(0)
+    }
+
+    pub fn reset_scrollback(&self) {
+        if let Ok(mut p) = self.parser.lock() {
+            p.screen_mut().set_scrollback(0);
+        }
+    }
+
     /// Terminates the underlying PTY child process cleanly if it is still running.
     pub fn kill(&self) {
         if let Ok(mut child) = self.child.lock() {
